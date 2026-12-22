@@ -2,5 +2,8 @@
 go = "latest"
 
 [tasks.compile]
-description = "Cross-compile espionage for linux/arm64"
-run = "CGO_ENABLED=0 GOOS=linux GOARCH=arm64 mise exec -- go build -o bin/espionage-linux-arm64 ./cmd/espionage"
+description = "Compile espionage for macOS and Linux (arm64)"
+run = [
+  "CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 mise exec -- go build -o bin/espionage-darwin-arm64 ./cmd/espionage",
+  "CGO_ENABLED=0 GOOS=linux GOARCH=arm64 mise exec -- go build -o bin/espionage-linux-arm64 ./cmd/espionage",
+]

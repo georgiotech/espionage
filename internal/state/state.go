@@ -21,9 +21,13 @@ type TargetState struct {
 	Name        string           `json:"name"`
 	Sandbox     string           `json:"sandbox,omitempty"`
 	Profile     string           `json:"profile,omitempty"`
-	SourcePath  string           `json:"source_path"`
-	DestPath    string           `json:"dest_path,omitempty"`
-	Status      string           `json:"status"`
+	SourcePath   string           `json:"source_path"`
+	DestPath     string           `json:"dest_path,omitempty"`
+	Branch       string           `json:"branch,omitempty"`
+	WorktreePath string           `json:"worktree_path,omitempty"`
+	BaseSHA      string           `json:"base_sha,omitempty"`
+	CommitSHA    string           `json:"commit_sha,omitempty"`
+	Status       string           `json:"status"`
 	Digest      string           `json:"digest,omitempty"`
 	Skills      []string         `json:"skills,omitempty"`
 	FileCount   int              `json:"file_count"`

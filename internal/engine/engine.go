@@ -144,6 +144,7 @@ func (e *Engine) syncTarget(ctx context.Context, target model.TargetSpec, dryRun
 		"changed", applyRes.Changed,
 		"skills", len(res.Skills),
 		"files", res.FileCount,
+		"branch", applyRes.Branch,
 		"dry_run", dryRun,
 	)
 
@@ -151,6 +152,8 @@ func (e *Engine) syncTarget(ctx context.Context, target model.TargetSpec, dryRun
 		Target:     target,
 		Status:     status,
 		DestPath:   applyRes.DestPath,
+		Branch:     applyRes.Branch,
+		CommitSHA:  applyRes.CommitSHA,
 		Changed:    applyRes.Changed,
 		Skills:     applyRes.Skills,
 		FileCount:  applyRes.FileCount,

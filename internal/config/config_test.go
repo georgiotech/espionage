@@ -85,3 +85,30 @@ func TestParseSbxFlag(t *testing.T) {
 		t.Errorf("unexpected parsed sbx target: %+v", st2)
 	}
 }
+
+func TestGitSinkConfigValidation(t *testing.T) {
+	cfg := DefaultConfig()
+	kind, err := cfg.ResolvedSinkKind()
+	if err != nil || kind != model.SinkDir {
+		t.Fatalf("default sink = (%q, %v), want (%q, nil)", kind, err, model.SinkDir)
+	}
+
+	cfg.Sink = model.SinkGit
+	kind, err = cfg.ResolvedSinkKind()
+	if err != nil || kind != model.SinkGit {
+		t.Fatalf("git sink = (%q, %v), want (%q, nil)", kind, err, model.SinkGit)
+	}
+	if err := cfg.ValidateGitSink(); err != nil {
+		t.Fatalf("expected valid default git sink config, got %v", err)
+	}
+
+	cfg.Git.CommitMode = "bogus"
+	if err := cfg.ValidateGitSink(); err == nil {
+		t.Fatal("expected error for invalid git.commit_mode")
+	}
+
+	cfg.Sink = "unknown"
+	if _, err := cfg.ResolvedSinkKind(); err == nil {
+		t.Fatal("expected error for invalid sink kind")
+	}
+}

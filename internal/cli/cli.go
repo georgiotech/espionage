@@ -41,23 +41,33 @@ func (s *stringListFlag) Set(v string) error {
 }
 
 type commonOptions struct {
-	configPath string
-	outDir     string
-	stateFile  string
-	sbxBinary  string
-	hostPaths  stringListFlag
-	sbxSpecs   stringListFlag
-	only       string
-	dryRun     bool
-	verbose    bool
-	jsonOut    bool
+	configPath   string
+	sinkKind     string
+	outDir       string
+	stateFile    string
+	sbxBinary    string
+	worktreesDir string
+	baseBranch   string
+	branchPrefix string
+	commitMode   string
+	hostPaths    stringListFlag
+	sbxSpecs     stringListFlag
+	only         string
+	dryRun       bool
+	verbose      bool
+	jsonOut      bool
 }
 
 func bindCommonFlags(fs *flag.FlagSet, opts *commonOptions, includeJSON bool) {
 	fs.StringVar(&opts.configPath, "config", "", "Path to JSON config file (default: ~/.config/espionage/config.json)")
-	fs.StringVar(&opts.outDir, "out", "", "Output directory for scraped skills (overrides config)")
-	fs.StringVar(&opts.stateFile, "state", "", "Path to state.json (default: <out>/state.json)")
+	fs.StringVar(&opts.sinkKind, "sink", "", "Sink type: dir or git (overrides config)")
+	fs.StringVar(&opts.outDir, "out", "", "Output directory (for git sink, a path inside an existing git repo)")
+	fs.StringVar(&opts.stateFile, "state", "", "Path to state.json (default: <out>/state.json for dir sink, <worktrees-dir>/state.json for git sink)")
 	fs.StringVar(&opts.sbxBinary, "sbx-binary", "", "sbx CLI binary name or path (default: sbx)")
+	fs.StringVar(&opts.worktreesDir, "worktrees-dir", "", "Directory for git sink worktrees (default: ~/.local/share/espionage/worktrees/<repo>)")
+	fs.StringVar(&opts.baseBranch, "base-branch", "", "Base branch/ref for new git sink worktree branches (default: repo HEAD)")
+	fs.StringVar(&opts.branchPrefix, "branch-prefix", "", "Branch prefix for git sink (default: espionage)")
+	fs.StringVar(&opts.commitMode, "commit-mode", "", "Git sink commit mode: commit or amend (default: commit)")
 	fs.Var(&opts.hostPaths, "host-path", "Additional host path to scrape (repeatable)")
 	fs.Var(&opts.sbxSpecs, "sbx", "Additional sbx target as <sandbox> or <sandbox>:<path> (repeatable; default path: /home/agent/.hermes/skills/)")
 	fs.StringVar(&opts.only, "only", "", "Comma-separated filter matching target kind (host|sbx), id, name, or sandbox")
@@ -81,7 +91,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "daemon":
 		return runDaemon(ctx, args[1:], stdout, stderr)
 	case "status":
-		return runStatus(args[1:], stdout, stderr)
+		return runStatus(ctx, args[1:], stdout, stderr)
 	case "init":
 		return runInit(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
@@ -126,7 +136,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	cfg, targets, eng, err := buildRuntime(opts, stderr)
+	cfg, targets, eng, err := buildRuntime(ctx, opts, stderr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -166,7 +176,7 @@ func runDaemon(ctx context.Context, args []string, _ io.Writer, stderr io.Writer
 		return 2
 	}
 
-	cfg, targets, eng, err := buildRuntime(opts, stderr)
+	cfg, targets, eng, err := buildRuntime(ctx, opts, stderr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -188,14 +198,16 @@ func runDaemon(ctx context.Context, args []string, _ io.Writer, stderr io.Writer
 	return 0
 }
 
-func runStatus(args []string, stdout, stderr io.Writer) int {
+func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var configPath, outDir, stateFile string
+	var configPath, sinkKind, outDir, stateFile, worktreesDir string
 	var jsonOut bool
 	fs.StringVar(&configPath, "config", "", "Path to JSON config file")
+	fs.StringVar(&sinkKind, "sink", "", "Sink type: dir or git (overrides config)")
 	fs.StringVar(&outDir, "out", "", "Output directory (overrides config)")
 	fs.StringVar(&stateFile, "state", "", "Path to state.json (overrides config)")
+	fs.StringVar(&worktreesDir, "worktrees-dir", "", "Directory for git sink worktrees (overrides config)")
 	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -209,13 +221,20 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
+	if strings.TrimSpace(sinkKind) != "" {
+		cfg.Sink = model.SinkKind(strings.TrimSpace(sinkKind))
+	}
 	if strings.TrimSpace(outDir) != "" {
 		cfg.OutputDir = outDir
 	}
 	if strings.TrimSpace(stateFile) != "" {
 		cfg.StateFile = stateFile
 	}
-	resolvedState, err := cfg.ResolvedStateFile()
+	if strings.TrimSpace(worktreesDir) != "" {
+		cfg.Git.WorktreesDir = worktreesDir
+	}
+
+	resolvedState, err := resolveStatePath(ctx, cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -243,21 +262,38 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ids := make([]string, 0, len(st.Targets))
-	for id := range st.Targets {
+	hasBranches := false
+	for id, ts := range st.Targets {
 		ids = append(ids, id)
+		if ts.Branch != "" {
+			hasBranches = true
+		}
 	}
 	sort.Strings(ids)
 
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "TARGET\tKIND\tSTATUS\tSKILLS\tFILES\tLAST SEEN\tDEST")
+	if hasBranches {
+		_, _ = fmt.Fprintln(tw, "TARGET\tKIND\tSTATUS\tSKILLS\tFILES\tBRANCH\tLAST SEEN\tDEST")
+	} else {
+		_, _ = fmt.Fprintln(tw, "TARGET\tKIND\tSTATUS\tSKILLS\tFILES\tLAST SEEN\tDEST")
+	}
 	for _, id := range ids {
 		ts := st.Targets[id]
 		lastSeen := "-"
 		if !ts.LastSeen.IsZero() {
 			lastSeen = ts.LastSeen.UTC().Format(time.RFC3339)
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
-			ts.ID, ts.Kind, ts.Status, len(ts.Skills), ts.FileCount, lastSeen, ts.DestPath)
+		if hasBranches {
+			branch := ts.Branch
+			if branch == "" {
+				branch = "-"
+			}
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
+				ts.ID, ts.Kind, ts.Status, len(ts.Skills), ts.FileCount, branch, lastSeen, ts.DestPath)
+		} else {
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
+				ts.ID, ts.Kind, ts.Status, len(ts.Skills), ts.FileCount, lastSeen, ts.DestPath)
+		}
 	}
 	_ = tw.Flush()
 	return 0
@@ -266,9 +302,11 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 func runInit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var configPath string
+	var configPath, sinkKind, outDir string
 	var force bool
 	fs.StringVar(&configPath, "config", "", "Path to write config file (default: ~/.config/espionage/config.json)")
+	fs.StringVar(&sinkKind, "sink", "", "Initial sink type: dir or git (default: dir)")
+	fs.StringVar(&outDir, "out", "", "Initial output_dir value")
 	fs.BoolVar(&force, "force", false, "Overwrite existing config file")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -301,7 +339,19 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if err := config.WriteFile(targetPath, config.StarterConfig()); err != nil {
+	starter := config.StarterConfig()
+	if strings.TrimSpace(sinkKind) != "" {
+		starter.Sink = model.SinkKind(strings.TrimSpace(sinkKind))
+		if _, err := starter.ResolvedSinkKind(); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+	}
+	if strings.TrimSpace(outDir) != "" {
+		starter.OutputDir = outDir
+	}
+
+	if err := config.WriteFile(targetPath, starter); err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -310,12 +360,48 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func buildRuntime(opts commonOptions, logOut io.Writer) (config.Config, []model.TargetSpec, *engine.Engine, error) {
+func resolveStatePath(ctx context.Context, cfg config.Config) (string, error) {
+	if strings.TrimSpace(cfg.StateFile) != "" {
+		return config.ExpandPath(cfg.StateFile)
+	}
+	kind, err := cfg.ResolvedSinkKind()
+	if err != nil {
+		return "", err
+	}
+	if kind == model.SinkGit {
+		if strings.TrimSpace(cfg.Git.WorktreesDir) != "" {
+			wtDir, err := config.ExpandPath(cfg.Git.WorktreesDir)
+			if err != nil {
+				return "", err
+			}
+			return wtDir + string(os.PathSeparator) + "state.json", nil
+		}
+		outDir, err := cfg.ResolvedOutputDir()
+		if err != nil {
+			return "", err
+		}
+		repoRoot, _, err := sink.DiscoverGitRepo(ctx, "git", outDir)
+		if err != nil {
+			return "", err
+		}
+		wtDir, err := sink.DefaultWorktreesDir(repoRoot)
+		if err != nil {
+			return "", err
+		}
+		return wtDir + string(os.PathSeparator) + "state.json", nil
+	}
+	return cfg.ResolvedStateFile()
+}
+
+func buildRuntime(ctx context.Context, opts commonOptions, logOut io.Writer) (config.Config, []model.TargetSpec, *engine.Engine, error) {
 	cfg, _, err := config.Load(opts.configPath)
 	if err != nil {
 		return config.Config{}, nil, nil, err
 	}
 
+	if strings.TrimSpace(opts.sinkKind) != "" {
+		cfg.Sink = model.SinkKind(strings.TrimSpace(opts.sinkKind))
+	}
 	if strings.TrimSpace(opts.outDir) != "" {
 		cfg.OutputDir = opts.outDir
 	}
@@ -324,6 +410,18 @@ func buildRuntime(opts commonOptions, logOut io.Writer) (config.Config, []model.
 	}
 	if strings.TrimSpace(opts.sbxBinary) != "" {
 		cfg.SbxBinary = opts.sbxBinary
+	}
+	if strings.TrimSpace(opts.worktreesDir) != "" {
+		cfg.Git.WorktreesDir = opts.worktreesDir
+	}
+	if strings.TrimSpace(opts.baseBranch) != "" {
+		cfg.Git.BaseBranch = opts.baseBranch
+	}
+	if strings.TrimSpace(opts.branchPrefix) != "" {
+		cfg.Git.BranchPrefix = opts.branchPrefix
+	}
+	if strings.TrimSpace(opts.commitMode) != "" {
+		cfg.Git.CommitMode = opts.commitMode
 	}
 
 	for _, hp := range opts.hostPaths {
@@ -353,14 +451,52 @@ func buildRuntime(opts commonOptions, logOut io.Writer) (config.Config, []model.
 	if err != nil {
 		return config.Config{}, nil, nil, err
 	}
-	statePath, err := cfg.ResolvedStateFile()
+
+	sinkKind, err := cfg.ResolvedSinkKind()
 	if err != nil {
 		return config.Config{}, nil, nil, err
 	}
 
-	dirSink, err := sink.NewDir(outDir, statePath)
-	if err != nil {
-		return config.Config{}, nil, nil, err
+	var activeSink sink.Sink
+	switch sinkKind {
+	case model.SinkDir:
+		statePath, err := cfg.ResolvedStateFile()
+		if err != nil {
+			return config.Config{}, nil, nil, err
+		}
+		activeSink, err = sink.NewDir(outDir, statePath)
+		if err != nil {
+			return config.Config{}, nil, nil, err
+		}
+	case model.SinkGit:
+		if err := cfg.ValidateGitSink(); err != nil {
+			return config.Config{}, nil, nil, err
+		}
+		var wtDir string
+		if strings.TrimSpace(cfg.Git.WorktreesDir) != "" {
+			wtDir, err = config.ExpandPath(cfg.Git.WorktreesDir)
+			if err != nil {
+				return config.Config{}, nil, nil, err
+			}
+		}
+		var statePath string
+		if strings.TrimSpace(cfg.StateFile) != "" {
+			statePath, err = config.ExpandPath(cfg.StateFile)
+			if err != nil {
+				return config.Config{}, nil, nil, err
+			}
+		}
+		activeSink, err = sink.NewGit(ctx, sink.GitOptions{
+			TargetDir:    outDir,
+			StateFile:    statePath,
+			WorktreesDir: wtDir,
+			BaseBranch:   cfg.Git.BaseBranch,
+			BranchPrefix: cfg.Git.BranchPrefix,
+			CommitMode:   cfg.Git.CommitMode,
+		})
+		if err != nil {
+			return config.Config{}, nil, nil, err
+		}
 	}
 
 	level := slog.LevelInfo
@@ -376,7 +512,7 @@ func buildRuntime(opts commonOptions, logOut io.Writer) (config.Config, []model.
 			source.NewHost(),
 			source.NewSbx(cfg.SbxBinary, nil),
 		},
-		dirSink,
+		activeSink,
 		exclude.New(cfg.Exclude),
 		logger,
 	)
@@ -419,10 +555,17 @@ func printSyncTable(w io.Writer, outcomes []model.SyncOutcome, dryRun bool) {
 	_, _ = fmt.Fprintln(tw, "TARGET\tKIND\tSTATUS\tSKILLS\tFILES\tDETAIL")
 	for _, o := range outcomes {
 		detail := o.DestPath
+		if o.Branch != "" {
+			if o.CommitSHA != "" && len(o.CommitSHA) >= 7 {
+				detail = fmt.Sprintf("%s @ %s (%s)", o.Branch, o.CommitSHA[:7], o.DestPath)
+			} else {
+				detail = fmt.Sprintf("%s (%s)", o.Branch, o.DestPath)
+			}
+		}
 		if o.Message != "" {
 			detail = o.Message
 		} else if len(o.Skills) > 0 {
-			detail = fmt.Sprintf("%s (%s)", o.DestPath, strings.Join(o.Skills, ", "))
+			detail = fmt.Sprintf("%s [%s]", detail, strings.Join(o.Skills, ", "))
 		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\n",
 			o.Target.ID, o.Target.Kind, o.Status, len(o.Skills), o.FileCount, detail)

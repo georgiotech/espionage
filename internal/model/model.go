@@ -14,6 +14,14 @@ const (
 	KindSbx  TargetKind = "sbx"
 )
 
+// SinkKind identifies how scraped skills are stored.
+type SinkKind string
+
+const (
+	SinkDir SinkKind = "dir"
+	SinkGit SinkKind = "git"
+)
+
 // TargetSpec describes a single configured scrape target.
 type TargetSpec struct {
 	ID      string     `json:"id"`
@@ -38,6 +46,8 @@ type ExtractResult struct {
 // ApplyResult describes the outcome of applying a staged extraction into a sink.
 type ApplyResult struct {
 	DestPath   string
+	Branch     string
+	CommitSHA  string
 	Changed    bool
 	DryRun     bool
 	Skills     []string
@@ -51,6 +61,8 @@ type SyncOutcome struct {
 	Target     TargetSpec    `json:"target"`
 	Status     string        `json:"status"`
 	DestPath   string        `json:"dest_path,omitempty"`
+	Branch     string        `json:"branch,omitempty"`
+	CommitSHA  string        `json:"commit_sha,omitempty"`
 	Changed    bool          `json:"changed"`
 	Skills     []string      `json:"skills,omitempty"`
 	FileCount  int           `json:"file_count"`

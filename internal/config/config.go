@@ -19,6 +19,12 @@ const (
 	DefaultInterval = "5m"
 	// DefaultSbxBinary is the default sbx CLI binary name.
 	DefaultSbxBinary = "sbx"
+	// DefaultGitBranchPrefix is the default branch prefix for the git worktree sink.
+	DefaultGitBranchPrefix = "espionage"
+	// DefaultGitCommitMode is the default commit strategy for the git worktree sink.
+	DefaultGitCommitMode = "commit"
+	// DefaultGitWorktreesBaseDir is the default root directory for git sink worktrees.
+	DefaultGitWorktreesBaseDir = "~/.local/share/espionage/worktrees"
 )
 
 // DefaultExclude lists patterns excluded from scraped skill trees by default.
@@ -46,12 +52,22 @@ type SbxTargetConfig struct {
 	Enabled *bool  `json:"enabled,omitempty"`
 }
 
+// GitSinkConfig configures the git worktree sink when Config.Sink == "git".
+type GitSinkConfig struct {
+	BaseBranch   string `json:"base_branch,omitempty"`
+	WorktreesDir string `json:"worktrees_dir,omitempty"`
+	BranchPrefix string `json:"branch_prefix,omitempty"`
+	CommitMode   string `json:"commit_mode,omitempty"`
+}
+
 // Config is the top-level espionage configuration.
 type Config struct {
+	Sink        model.SinkKind     `json:"sink,omitempty"`
 	OutputDir   string             `json:"output_dir"`
 	StateFile   string             `json:"state_file,omitempty"`
 	Interval    string             `json:"interval"`
 	SbxBinary   string             `json:"sbx_binary,omitempty"`
+	Git         GitSinkConfig      `json:"git,omitempty"`
 	Exclude     []string           `json:"exclude,omitempty"`
 	HostTargets []HostTargetConfig `json:"host_targets"`
 	SbxTargets  []SbxTargetConfig  `json:"sbx_targets"`
@@ -76,9 +92,14 @@ func DefaultConfig() Config {
 	excludeCopy := make([]string, len(DefaultExclude))
 	copy(excludeCopy, DefaultExclude)
 	return Config{
-		OutputDir:   "~/.local/share/espionage/skills",
-		Interval:    DefaultInterval,
-		SbxBinary:   DefaultSbxBinary,
+		Sink:      model.SinkDir,
+		OutputDir: "~/.local/share/espionage/skills",
+		Interval:  DefaultInterval,
+		SbxBinary: DefaultSbxBinary,
+		Git: GitSinkConfig{
+			BranchPrefix: DefaultGitBranchPrefix,
+			CommitMode:   DefaultGitCommitMode,
+		},
 		Exclude:     excludeCopy,
 		HostTargets: DefaultHostTargets(),
 		SbxTargets:  []SbxTargetConfig{},
@@ -170,6 +191,9 @@ func WriteFile(path string, cfg Config) error {
 }
 
 func (c *Config) applyDefaults() {
+	if strings.TrimSpace(string(c.Sink)) == "" {
+		c.Sink = model.SinkDir
+	}
 	if strings.TrimSpace(c.OutputDir) == "" {
 		c.OutputDir = "~/.local/share/espionage/skills"
 	}
@@ -178,6 +202,12 @@ func (c *Config) applyDefaults() {
 	}
 	if strings.TrimSpace(c.SbxBinary) == "" {
 		c.SbxBinary = DefaultSbxBinary
+	}
+	if strings.TrimSpace(c.Git.BranchPrefix) == "" {
+		c.Git.BranchPrefix = DefaultGitBranchPrefix
+	}
+	if strings.TrimSpace(c.Git.CommitMode) == "" {
+		c.Git.CommitMode = DefaultGitCommitMode
 	}
 	if c.Exclude == nil {
 		c.Exclude = append([]string(nil), DefaultExclude...)
@@ -188,6 +218,32 @@ func (c *Config) applyDefaults() {
 	if c.SbxTargets == nil {
 		c.SbxTargets = []SbxTargetConfig{}
 	}
+}
+
+// ResolvedSinkKind validates and returns the configured sink kind ("dir" or "git").
+func (c Config) ResolvedSinkKind() (model.SinkKind, error) {
+	k := model.SinkKind(strings.ToLower(strings.TrimSpace(string(c.Sink))))
+	if k == "" {
+		return model.SinkDir, nil
+	}
+	switch k {
+	case model.SinkDir, model.SinkGit:
+		return k, nil
+	default:
+		return "", fmt.Errorf("unsupported sink %q (expected %q or %q)", c.Sink, model.SinkDir, model.SinkGit)
+	}
+}
+
+// ValidateGitSink validates git sink options when Sink == "git".
+func (c Config) ValidateGitSink() error {
+	mode := strings.ToLower(strings.TrimSpace(c.Git.CommitMode))
+	if mode == "" {
+		mode = DefaultGitCommitMode
+	}
+	if mode != "commit" && mode != "amend" {
+		return fmt.Errorf("unsupported git.commit_mode %q (expected \"commit\" or \"amend\")", c.Git.CommitMode)
+	}
+	return nil
 }
 
 // ExpandPath resolves a leading ~ or ~/ against the current user's home directory.

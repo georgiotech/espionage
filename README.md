@@ -1,55 +1,77 @@
 # espionage
 
-`espionage` is a lightweight Go CLI and daemon that scrapes agent skills from local host paths and `sbx` sandboxes into a structured output directory (with git worktree curation planned for v2).
+`espionage` is a lightweight Go CLI and daemon that scrapes agent skills from local host paths and `sbx` sandboxes into either a plain directory structure (`dir` sink) or per-target git worktrees (`git` sink).
 
 It is strictly a **read-only scraper**—it never modifies running sandboxes or injects skills back into agents.
 
-## v1 Targets
+## Targets
 
 - **Host paths (`host_targets`):** Pre-populated with global `agy` skill locations (`~/.gemini/config/skills` and `~/.gemini/antigravity/skills`), plus any arbitrary host directories configured in JSON or via `--host-path`.
 - **`sbx` sandboxes (`sbx_targets`):** Explicit `(sandbox, path)` targets scraped over `sbx exec` via streaming `tar` (default in-sandbox path: `/home/agent/.hermes/skills/`).
 
-When a target disappears (e.g., an `sbx` sandbox stops or is removed), `espionage` preserves the previously scraped files on disk and marks the target as `missing` in `state.json`.
+When a target disappears (e.g., an `sbx` sandbox stops or is removed), `espionage` preserves previously scraped files/branches and marks the target as `missing` in `state.json`.
+
+## Sinks (One Sink Per Config)
+
+### 1. Directory Sink (`"sink": "dir"`, default)
+Mirrors each target into `<output_dir>/host/<name>/` and `<output_dir>/sbx/<sandbox>/<profile>/`, storing metadata in `<output_dir>/state.json`.
+
+### 2. Git Worktree Sink (`"sink": "git"`)
+Writes each target into its own **git worktree** and **branch** inside an **existing** git repository (`espionage` never runs `git init`):
+
+- **Subdirectory-aware:** `output_dir` can be the repo root *or* any subdirectory inside the repo (e.g., `/path/to/mixin-repo/files/home/.hermes/skills`). `espionage` discovers the enclosing repo via `git rev-parse --show-toplevel`, creates a worktree for each target, and mirrors scraped skills only into that relative subdirectory inside the worktree—leaving all other repo files untouched.
+- **Sensible defaults:**
+  - **Worktrees location:** `~/.local/share/espionage/worktrees/<repo-name>-<hash8>/<target-slug>/` (override via `git.worktrees_dir` or `--worktrees-dir`), keeping worktrees and `state.json` outside your main repo working tree.
+  - **Branch naming:** `espionage/<target-id>` (e.g., `espionage/host/agy-global`, `espionage/sbx/hermes-1/default`; override prefix via `git.branch_prefix` or `--branch-prefix`).
+  - **Base ref:** Branches from `git.base_branch` (or repo `HEAD` if unset). On a freshly `git init`'d repository with no commits yet, initializes a clean empty-tree root branch via git plumbing without touching the main working tree (works on macOS Apple Git as well as newer Git).
+  - **Commit mode:** `"commit"` (default, incremental commits when skills change) or `"amend"` (rolling single commit off base).
 
 ## Build & Test
 
 `espionage` uses the Go standard library only (zero third-party dependencies).
 
 ```bash
-# With mise
-mise install
-go test ./...
-go build -o espionage ./cmd/espionage
+# Run unit tests
+mise exec -- go test ./...
+
+# Cross-compile for macOS and Linux (arm64) into bin/
+mise run compile
 ```
 
 ## Quickstart
 
 ```bash
-# 1. Create a starter config at ~/.config/espionage/config.json
-./espionage init
+# 1. Create a starter config (use --sink git --out /path/to/repo/skills for git sink)
+./bin/espionage-darwin-arm64 init
 
-# 2. Run a one-off scrape (uses global agy paths by default)
-./espionage sync
+# 2. One-off scrape to a directory
+./bin/espionage-darwin-arm64 sync --out ./scraped --sbx my-hermes-sandbox
 
-# 3. Scrape an ad-hoc sbx Hermes sandbox + custom output directory
-./espionage sync --out ./scraped --sbx my-hermes-sandbox
+# 3. One-off scrape into a git repo (worktrees + commits)
+./bin/espionage-darwin-arm64 sync --sink git --out /tmp/espionage-sink/skills --sbx my-hermes-sandbox
 
 # 4. Run continuously as a foreground daemon (suitable for launchd / systemd)
-./espionage daemon --interval 5m
+./bin/espionage-darwin-arm64 daemon --interval 5m
 
-# 5. Inspect tracked targets and last sync status
-./espionage status
+# 5. Inspect tracked targets, branches, and last sync status
+./bin/espionage-darwin-arm64 status
 ```
 
-## Configuration
+## Configuration Example (`git` sink)
 
 Default config path: `~/.config/espionage/config.json` (override with `--config`).
 
 ```json
 {
-  "output_dir": "~/.local/share/espionage/skills",
+  "sink": "git",
+  "output_dir": "/path/to/hermes-mixin/files/home/.hermes/skills",
   "interval": "5m",
   "sbx_binary": "sbx",
+  "git": {
+    "base_branch": "main",
+    "branch_prefix": "espionage",
+    "commit_mode": "commit"
+  },
   "exclude": [
     ".git",
     "__pycache__",
@@ -78,33 +100,12 @@ Default config path: `~/.config/espionage/config.json` (override with `--config`
 }
 ```
 
-### Output Layout (v1)
-
-```text
-<output_dir>/
-├── state.json
-├── host/
-│   ├── agy-global/
-│   │   └── <skill-name>/SKILL.md
-│   └── agy-antigravity-global/
-└── sbx/
-    └── <sandbox-name>/
-        └── <profile>/
-            └── <skill-name>/SKILL.md
-```
-
 ## Subcommands
 
 | Command | Purpose |
 | --- | --- |
-| `espionage sync` | Run a single scrape pass (`--out`, `--config`, `--host-path`, `--sbx`, `--only`, `--dry-run`, `--json`) |
+| `espionage sync` | Run a single scrape pass (`--sink`, `--out`, `--config`, `--worktrees-dir`, `--base-branch`, `--branch-prefix`, `--commit-mode`, `--host-path`, `--sbx`, `--only`, `--dry-run`, `--json`) |
 | `espionage daemon` | Run an initial scrape and poll continuously on `--interval` until `SIGINT`/`SIGTERM` |
-| `espionage status` | Print tracked targets, discovered skill counts, and last seen timestamps from `state.json` |
-| `espionage init` | Write a starter `config.json` pre-populated with global `agy` paths and an example `sbx` target |
+| `espionage status` | Print tracked targets, branches, skill counts, and last seen timestamps from `state.json` |
+| `espionage init` | Write a starter `config.json` (`--sink`, `--out`, `--config`, `--force`) |
 | `espionage version` | Print version |
-
-## Roadmap (v2)
-
-- Git repository / per-profile worktree sink (`GitWorktreeSink`) with review branch finalization on sandbox disappearance.
-- Automatic `sbx ls` sandbox and Hermes profile discovery (`.sync-id` / `.base-sha`).
-- Additional host agent presets (Claude Code, Codex, etc.).

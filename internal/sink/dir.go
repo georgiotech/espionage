@@ -224,6 +224,13 @@ func mirrorDir(ctx context.Context, srcDir, dstDir string) error {
 		if err != nil {
 			return err
 		}
+		// Never delete git metadata if mirroring directly into a git worktree root.
+		if rel == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
 			if _, ok := presentDirs[rel]; !ok {
 				stale = append(stale, dstPath)
