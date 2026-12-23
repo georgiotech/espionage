@@ -43,6 +43,11 @@ func (d *DirSink) DestPath(target model.TargetSpec) string {
 	return filepath.Join(d.outputDir, filepath.FromSlash(target.ID))
 }
 
+// LockPath returns the advisory lock file path for serializing concurrent syncs.
+func (d *DirSink) LockPath() string {
+	return filepath.Join(filepath.Dir(d.statePath), ".espionage.lock")
+}
+
 // Apply mirrors stagedDir into target's destination directory if content has changed.
 func (d *DirSink) Apply(
 	ctx context.Context,
@@ -97,6 +102,7 @@ func (d *DirSink) Apply(
 		if changed {
 			ts.LastChanged = now
 		}
+		ts.MissingSince = time.Time{}
 		ts.LastError = ""
 	}
 
@@ -112,9 +118,9 @@ func (d *DirSink) Apply(
 }
 
 // MarkMissing records that target could not be reached while preserving any previously extracted files.
-func (d *DirSink) MarkMissing(_ context.Context, target model.TargetSpec, reason string, dryRun bool) error {
+func (d *DirSink) MarkMissing(_ context.Context, target model.TargetSpec, reason string, dryRun bool) (string, error) {
 	if dryRun {
-		return nil
+		return "missing", nil
 	}
 	now := d.now()
 	dest := d.DestPath(target)
@@ -134,10 +140,13 @@ func (d *DirSink) MarkMissing(_ context.Context, target model.TargetSpec, reason
 	if ts.DestPath == "" {
 		ts.DestPath = dest
 	}
+	if ts.MissingSince.IsZero() {
+		ts.MissingSince = now
+	}
 	ts.Status = "missing"
 	ts.LastSynced = now
 	ts.LastError = reason
-	return nil
+	return "missing", nil
 }
 
 // Flush writes state.json atomically to disk.

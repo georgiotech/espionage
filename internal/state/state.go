@@ -32,11 +32,13 @@ type TargetState struct {
 	Skills      []string         `json:"skills,omitempty"`
 	FileCount   int              `json:"file_count"`
 	TotalBytes  int64            `json:"total_bytes"`
-	FirstSeen   time.Time        `json:"first_seen,omitempty"`
-	LastSeen    time.Time        `json:"last_seen,omitempty"`
-	LastSynced  time.Time        `json:"last_synced,omitempty"`
-	LastChanged time.Time        `json:"last_changed,omitempty"`
-	LastError   string           `json:"last_error,omitempty"`
+	FirstSeen    time.Time        `json:"first_seen,omitempty"`
+	LastSeen     time.Time        `json:"last_seen,omitempty"`
+	LastSynced   time.Time        `json:"last_synced,omitempty"`
+	LastChanged  time.Time        `json:"last_changed,omitempty"`
+	MissingSince time.Time        `json:"missing_since,omitempty"`
+	FinalizedAt  time.Time        `json:"finalized_at,omitempty"`
+	LastError    string           `json:"last_error,omitempty"`
 }
 
 // State is the root structure serialized to state.json.

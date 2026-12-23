@@ -18,6 +18,7 @@ import (
 	"espionage/internal/engine"
 	"espionage/internal/exclude"
 	"espionage/internal/model"
+	"espionage/internal/scout"
 	"espionage/internal/sink"
 	"espionage/internal/source"
 	"espionage/internal/state"
@@ -92,6 +93,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runDaemon(ctx, args[1:], stdout, stderr)
 	case "status":
 		return runStatus(ctx, args[1:], stdout, stderr)
+	case "scout":
+		return runScout(ctx, args[1:], stdout, stderr)
+	case "prune":
+		return runPrune(ctx, args[1:], stdout, stderr)
 	case "init":
 		return runInit(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
@@ -117,6 +122,8 @@ Commands:
   sync      Run a one-off scrape across configured targets
   daemon    Run continuously, polling targets on an interval
   status    Display tracked targets and last sync status from state.json
+  scout     Discover candidate skill targets on host and sbx (read-only)
+  prune     Clean up merged or finalized git sink worktrees and branches
   init      Generate a starter config file (pre-populated with global agy paths)
   version   Print version information
   help      Show this help message
@@ -360,6 +367,199 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runScout(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("scout", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var configPath, sbxBinary string
+	var noHost, noSbx, includeAll, jsonOut bool
+	fs.StringVar(&configPath, "config", "", "Path to JSON config file (default: ~/.config/espionage/config.json)")
+	fs.StringVar(&sbxBinary, "sbx-binary", "", "sbx CLI binary name or path (default: sbx)")
+	fs.BoolVar(&noHost, "no-host", false, "Skip scouting host skill directories")
+	fs.BoolVar(&noSbx, "no-sbx", false, "Skip scouting sbx sandboxes")
+	fs.BoolVar(&includeAll, "all", false, "Include missing known host presets even when not configured")
+	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cfg, _, err := config.Load(configPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	findings, warnings, err := scout.Run(ctx, cfg, scout.Options{
+		IncludeHost: !noHost,
+		IncludeSbx:  !noSbx,
+		IncludeAll:  includeAll,
+		SbxBinary:   sbxBinary,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	for _, w := range warnings {
+		_, _ = fmt.Fprintf(stderr, "warning: %s\n", w)
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(findings); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error encoding json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(findings) == 0 {
+		_, _ = fmt.Fprintln(stdout, "No candidate skill targets found.")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "KIND\tTARGET\tPATH\tSKILLS\tCONFIGURED\tSTATUS")
+	for _, f := range findings {
+		status := f.Status
+		if f.Note != "" {
+			status = fmt.Sprintf("%s (%s)", status, f.Note)
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\n",
+			f.Kind, f.Name, f.Path, f.SkillCount, f.Configured, status)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func runPrune(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var configPath, outDir, stateFile, worktreesDir, baseBranch, targetID string
+	var merged, allFinalized, dryRun, jsonOut bool
+	fs.StringVar(&configPath, "config", "", "Path to JSON config file")
+	fs.StringVar(&outDir, "out", "", "Output directory inside existing git repo (overrides config)")
+	fs.StringVar(&stateFile, "state", "", "Path to state.json (overrides config)")
+	fs.StringVar(&worktreesDir, "worktrees-dir", "", "Directory for git sink worktrees (overrides config)")
+	fs.StringVar(&baseBranch, "base-branch", "", "Base branch to check merged status against (overrides config)")
+	fs.BoolVar(&merged, "merged", false, "Prune branches already merged into base_branch (default when no selector given)")
+	fs.BoolVar(&allFinalized, "all", false, "Prune all finalized (ready_for_review / pruned) targets")
+	fs.StringVar(&targetID, "target", "", "Explicitly prune a single target ID")
+	fs.BoolVar(&dryRun, "dry-run", false, "Preview prune actions without deleting worktrees or branches")
+	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cfg, _, err := config.Load(configPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if strings.TrimSpace(outDir) != "" {
+		cfg.OutputDir = outDir
+	}
+	if strings.TrimSpace(stateFile) != "" {
+		cfg.StateFile = stateFile
+	}
+	if strings.TrimSpace(worktreesDir) != "" {
+		cfg.Git.WorktreesDir = worktreesDir
+	}
+	if strings.TrimSpace(baseBranch) != "" {
+		cfg.Git.BaseBranch = baseBranch
+	}
+
+	resolvedOut, err := cfg.ResolvedOutputDir()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	var wtDir string
+	if strings.TrimSpace(cfg.Git.WorktreesDir) != "" {
+		wtDir, err = config.ExpandPath(cfg.Git.WorktreesDir)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+	}
+	var resolvedState string
+	if strings.TrimSpace(cfg.StateFile) != "" {
+		resolvedState, err = config.ExpandPath(cfg.StateFile)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+	}
+
+	gitSink, err := sink.NewGit(ctx, sink.GitOptions{
+		TargetDir:    resolvedOut,
+		StateFile:    resolvedState,
+		WorktreesDir: wtDir,
+		BaseBranch:   cfg.Git.BaseBranch,
+		BranchPrefix: cfg.Git.BranchPrefix,
+		CommitMode:   cfg.Git.CommitMode,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if !merged && !allFinalized && strings.TrimSpace(targetID) == "" {
+		merged = true
+	}
+
+	entries, err := gitSink.Prune(ctx, sink.PruneOptions{
+		Merged:       merged,
+		TargetID:     strings.TrimSpace(targetID),
+		AllFinalized: allFinalized,
+		DryRun:       dryRun,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(entries); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error encoding json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(entries) == 0 {
+		_, _ = fmt.Fprintln(stdout, "Nothing to prune.")
+		return 0
+	}
+	if dryRun {
+		_, _ = fmt.Fprintln(stdout, "[dry-run] no worktrees, branches, or state entries were deleted")
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "TARGET\tBRANCH\tWORKTREE\tREASON")
+	for _, e := range entries {
+		br := e.Branch
+		if br == "" {
+			br = "-"
+		}
+		wt := e.WorktreePath
+		if wt == "" {
+			wt = "-"
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.TargetID, br, wt, e.Reason)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
 func resolveStatePath(ctx context.Context, cfg config.Config) (string, error) {
 	if strings.TrimSpace(cfg.StateFile) != "" {
 		return config.ExpandPath(cfg.StateFile)
@@ -486,13 +686,25 @@ func buildRuntime(ctx context.Context, opts commonOptions, logOut io.Writer) (co
 				return config.Config{}, nil, nil, err
 			}
 		}
+		gracePeriod, err := cfg.Git.ParsedGracePeriod()
+		if err != nil {
+			return config.Config{}, nil, nil, err
+		}
+		lazy := cfg.Git.LazyWorktreesEnabled()
+		squash := cfg.Git.FinalizeSquashEnabled()
+		keepWT := cfg.Git.FinalizeKeepWorktreeEnabled()
 		activeSink, err = sink.NewGit(ctx, sink.GitOptions{
-			TargetDir:    outDir,
-			StateFile:    statePath,
-			WorktreesDir: wtDir,
-			BaseBranch:   cfg.Git.BaseBranch,
-			BranchPrefix: cfg.Git.BranchPrefix,
-			CommitMode:   cfg.Git.CommitMode,
+			TargetDir:            outDir,
+			StateFile:            statePath,
+			WorktreesDir:         wtDir,
+			BaseBranch:           cfg.Git.BaseBranch,
+			BranchPrefix:         cfg.Git.BranchPrefix,
+			CommitMode:           cfg.Git.CommitMode,
+			LazyWorktrees:        &lazy,
+			GracePeriod:          &gracePeriod,
+			FinalizeSquash:       &squash,
+			FinalizeKeepWorktree: &keepWT,
+			Exclude:              exclude.New(cfg.Exclude),
 		})
 		if err != nil {
 			return config.Config{}, nil, nil, err

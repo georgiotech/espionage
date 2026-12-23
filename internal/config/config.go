@@ -23,6 +23,8 @@ const (
 	DefaultGitBranchPrefix = "espionage"
 	// DefaultGitCommitMode is the default commit strategy for the git worktree sink.
 	DefaultGitCommitMode = "commit"
+	// DefaultGitGracePeriod is the default disappearance grace period for ephemeral sbx targets.
+	DefaultGitGracePeriod = "2h"
 	// DefaultGitWorktreesBaseDir is the default root directory for git sink worktrees.
 	DefaultGitWorktreesBaseDir = "~/.local/share/espionage/worktrees"
 )
@@ -54,10 +56,54 @@ type SbxTargetConfig struct {
 
 // GitSinkConfig configures the git worktree sink when Config.Sink == "git".
 type GitSinkConfig struct {
-	BaseBranch   string `json:"base_branch,omitempty"`
-	WorktreesDir string `json:"worktrees_dir,omitempty"`
-	BranchPrefix string `json:"branch_prefix,omitempty"`
-	CommitMode   string `json:"commit_mode,omitempty"`
+	BaseBranch           string `json:"base_branch,omitempty"`
+	WorktreesDir         string `json:"worktrees_dir,omitempty"`
+	BranchPrefix         string `json:"branch_prefix,omitempty"`
+	CommitMode           string `json:"commit_mode,omitempty"`
+	LazyWorktrees        *bool  `json:"lazy_worktrees,omitempty"`
+	GracePeriod          string `json:"grace_period,omitempty"`
+	FinalizeSquash       *bool  `json:"finalize_squash,omitempty"`
+	FinalizeKeepWorktree *bool  `json:"finalize_keep_worktree,omitempty"`
+}
+
+// LazyWorktreesEnabled reports whether worktrees should be created lazily (default true).
+func (g GitSinkConfig) LazyWorktreesEnabled() bool {
+	if g.LazyWorktrees == nil {
+		return true
+	}
+	return *g.LazyWorktrees
+}
+
+// FinalizeSquashEnabled reports whether finalization squashes WIP commits into one review commit (default true).
+func (g GitSinkConfig) FinalizeSquashEnabled() bool {
+	if g.FinalizeSquash == nil {
+		return true
+	}
+	return *g.FinalizeSquash
+}
+
+// FinalizeKeepWorktreeEnabled reports whether finalized worktrees stay checked out on disk (default false).
+func (g GitSinkConfig) FinalizeKeepWorktreeEnabled() bool {
+	if g.FinalizeKeepWorktree == nil {
+		return false
+	}
+	return *g.FinalizeKeepWorktree
+}
+
+// ParsedGracePeriod parses and validates git.grace_period (default 2h).
+func (g GitSinkConfig) ParsedGracePeriod() (time.Duration, error) {
+	raw := strings.TrimSpace(g.GracePeriod)
+	if raw == "" {
+		raw = DefaultGitGracePeriod
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid git.grace_period %q: %w", g.GracePeriod, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("git.grace_period must be non-negative, got %s", d)
+	}
+	return d, nil
 }
 
 // Config is the top-level espionage configuration.
@@ -87,7 +133,9 @@ func DefaultHostTargets() []HostTargetConfig {
 	}
 }
 
-// DefaultConfig returns a ready-to-run v1 configuration pre-populated with global agy host paths.
+func boolPtr(v bool) *bool { return &v }
+
+// DefaultConfig returns a ready-to-run configuration pre-populated with global agy host paths.
 func DefaultConfig() Config {
 	excludeCopy := make([]string, len(DefaultExclude))
 	copy(excludeCopy, DefaultExclude)
@@ -97,8 +145,12 @@ func DefaultConfig() Config {
 		Interval:  DefaultInterval,
 		SbxBinary: DefaultSbxBinary,
 		Git: GitSinkConfig{
-			BranchPrefix: DefaultGitBranchPrefix,
-			CommitMode:   DefaultGitCommitMode,
+			BranchPrefix:         DefaultGitBranchPrefix,
+			CommitMode:           DefaultGitCommitMode,
+			LazyWorktrees:        boolPtr(true),
+			GracePeriod:          DefaultGitGracePeriod,
+			FinalizeSquash:       boolPtr(true),
+			FinalizeKeepWorktree: boolPtr(false),
 		},
 		Exclude:     excludeCopy,
 		HostTargets: DefaultHostTargets(),
@@ -209,6 +261,9 @@ func (c *Config) applyDefaults() {
 	if strings.TrimSpace(c.Git.CommitMode) == "" {
 		c.Git.CommitMode = DefaultGitCommitMode
 	}
+	if strings.TrimSpace(c.Git.GracePeriod) == "" {
+		c.Git.GracePeriod = DefaultGitGracePeriod
+	}
 	if c.Exclude == nil {
 		c.Exclude = append([]string(nil), DefaultExclude...)
 	}
@@ -242,6 +297,9 @@ func (c Config) ValidateGitSink() error {
 	}
 	if mode != "commit" && mode != "amend" {
 		return fmt.Errorf("unsupported git.commit_mode %q (expected \"commit\" or \"amend\")", c.Git.CommitMode)
+	}
+	if _, err := c.Git.ParsedGracePeriod(); err != nil {
+		return err
 	}
 	return nil
 }

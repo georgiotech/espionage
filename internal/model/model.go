@@ -48,12 +48,24 @@ type ApplyResult struct {
 	DestPath   string
 	Branch     string
 	CommitSHA  string
+	Status     string
 	Changed    bool
 	DryRun     bool
 	Skills     []string
 	FileCount  int
 	TotalBytes int64
 	Digest     string
+}
+
+// PruneEntry describes one target processed by `espionage prune`.
+type PruneEntry struct {
+	TargetID        string `json:"target_id"`
+	Branch          string `json:"branch,omitempty"`
+	WorktreePath    string `json:"worktree_path,omitempty"`
+	Reason          string `json:"reason"`
+	RemovedWorktree bool   `json:"removed_worktree"`
+	RemovedBranch   bool   `json:"removed_branch"`
+	DryRun          bool   `json:"dry_run"`
 }
 
 // SyncOutcome summarizes a single target's result within a sync pass.

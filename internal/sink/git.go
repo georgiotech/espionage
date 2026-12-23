@@ -1,47 +1,72 @@
 package sink
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"espionage/internal/exclude"
+	"espionage/internal/lock"
 	"espionage/internal/model"
 	"espionage/internal/state"
+	"espionage/internal/tree"
 )
 
 // GitOptions configures a GitWorktreeSink.
 type GitOptions struct {
-	TargetDir    string
-	StateFile    string
-	WorktreesDir string
-	BaseBranch   string
-	BranchPrefix string
-	CommitMode   string
-	GitBinary    string
+	TargetDir            string
+	StateFile            string
+	WorktreesDir         string
+	BaseBranch           string
+	BranchPrefix         string
+	CommitMode           string
+	LazyWorktrees        *bool
+	GracePeriod          *time.Duration
+	FinalizeSquash       *bool
+	FinalizeKeepWorktree *bool
+	Exclude              *exclude.Matcher
+	GitBinary            string
 }
 
-// GitWorktreeSink mirrors each scraped target into its own git worktree and branch
-// rooted in an existing git repository. TargetDir may be the repository root or any
-// subdirectory inside the repository.
+// PruneOptions controls which tracked branches/worktrees are pruned.
+type PruneOptions struct {
+	Merged       bool
+	TargetID     string
+	AllFinalized bool
+	DryRun       bool
+}
+
+// GitWorktreeSink mirrors each scraped skill set into its own git worktree and branch
+// rooted in an existing git repository. All skill sets map onto the same relative subdirectory
+// (relSubdir) inside their respective worktrees so conflicting edits surface as Git merge conflicts.
 type GitWorktreeSink struct {
-	gitBin       string
-	repoRoot     string
-	relSubdir    string
-	worktreesDir string
-	statePath    string
-	baseBranch   string
-	branchPrefix string
-	commitMode   string
-	state        *state.State
-	now          func() time.Time
+	gitBin               string
+	repoRoot             string
+	relSubdir            string
+	worktreesDir         string
+	statePath            string
+	baseBranch           string
+	branchPrefix         string
+	commitMode           string
+	lazyWorktrees        bool
+	gracePeriod          time.Duration
+	finalizeSquash       bool
+	finalizeKeepWorktree bool
+	exclude              *exclude.Matcher
+	state                *state.State
+	now                  func() time.Time
 }
 
 // DiscoverGitRepo locates the enclosing git repository for targetDir without initializing one,
@@ -174,22 +199,50 @@ func NewGit(ctx context.Context, opts GitOptions) (*GitWorktreeSink, error) {
 		return nil, fmt.Errorf("unsupported git commit_mode %q (expected \"commit\" or \"amend\")", opts.CommitMode)
 	}
 
+	lazyWorktrees := true
+	if opts.LazyWorktrees != nil {
+		lazyWorktrees = *opts.LazyWorktrees
+	}
+
+	gracePeriod := 2 * time.Hour
+	if opts.GracePeriod != nil {
+		if *opts.GracePeriod < 0 {
+			return nil, fmt.Errorf("git grace_period must be non-negative, got %s", *opts.GracePeriod)
+		}
+		gracePeriod = *opts.GracePeriod
+	}
+
+	finalizeSquash := true
+	if opts.FinalizeSquash != nil {
+		finalizeSquash = *opts.FinalizeSquash
+	}
+
+	finalizeKeepWorktree := false
+	if opts.FinalizeKeepWorktree != nil {
+		finalizeKeepWorktree = *opts.FinalizeKeepWorktree
+	}
+
 	st, err := state.Load(statePath)
 	if err != nil {
 		return nil, err
 	}
 
 	return &GitWorktreeSink{
-		gitBin:       gitBin,
-		repoRoot:     repoRoot,
-		relSubdir:    relSubdir,
-		worktreesDir: worktreesDir,
-		statePath:    statePath,
-		baseBranch:   strings.TrimSpace(opts.BaseBranch),
-		branchPrefix: branchPrefix,
-		commitMode:   commitMode,
-		state:        st,
-		now:          func() time.Time { return time.Now().UTC() },
+		gitBin:               gitBin,
+		repoRoot:             repoRoot,
+		relSubdir:            relSubdir,
+		worktreesDir:         worktreesDir,
+		statePath:            statePath,
+		baseBranch:           strings.TrimSpace(opts.BaseBranch),
+		branchPrefix:         branchPrefix,
+		commitMode:           commitMode,
+		lazyWorktrees:        lazyWorktrees,
+		gracePeriod:          gracePeriod,
+		finalizeSquash:       finalizeSquash,
+		finalizeKeepWorktree: finalizeKeepWorktree,
+		exclude:              opts.Exclude,
+		state:                st,
+		now:                  func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 
@@ -204,6 +257,11 @@ func (g *GitWorktreeSink) WorktreesDir() string { return g.worktreesDir }
 
 // StatePath returns the state.json path used by this sink.
 func (g *GitWorktreeSink) StatePath() string { return g.statePath }
+
+// LockPath returns the advisory lock file path for serializing concurrent git syncs.
+func (g *GitWorktreeSink) LockPath() string {
+	return filepath.Join(g.worktreesDir, "espionage.lock")
+}
 
 // BranchName returns the git branch name assigned to target.
 func (g *GitWorktreeSink) BranchName(target model.TargetSpec) string {
@@ -225,8 +283,8 @@ func (g *GitWorktreeSink) DestPath(target model.TargetSpec) string {
 	return filepath.Join(wt, g.relSubdir)
 }
 
-// Apply ensures a dedicated worktree exists for target, mirrors stagedDir into the target
-// subdirectory inside that worktree, and commits changes on the target's branch.
+// Apply synchronizes stagedDir into target's worktree/branch, honoring lazy_worktrees,
+// dirty-worktree protection, and commit_mode.
 func (g *GitWorktreeSink) Apply(
 	ctx context.Context,
 	target model.TargetSpec,
@@ -240,8 +298,10 @@ func (g *GitWorktreeSink) Apply(
 	prev := g.state.Targets[target.ID]
 
 	_, wtStatErr := os.Stat(filepath.Join(wtPath, ".git"))
+	wtExists := wtStatErr == nil
 	_, destStatErr := os.Stat(dest)
-	changed := prev == nil || prev.Digest != res.Digest || wtStatErr != nil || destStatErr != nil
+	destExists := destStatErr == nil
+	branchExists := g.branchExists(ctx, branch)
 
 	var baseSHA, commitSHA string
 	if prev != nil {
@@ -249,11 +309,59 @@ func (g *GitWorktreeSink) Apply(
 		commitSHA = prev.CommitSHA
 	}
 
+	// Lazy worktree path: if neither worktree nor branch exists yet and lazy_worktrees is enabled,
+	// skip materializing a worktree/branch when scraped content matches base_sha:<relSubdir>.
+	if g.lazyWorktrees && !wtExists && !branchExists {
+		resolvedBase, orphan, err := g.resolveBaseCommit(ctx)
+		if err != nil {
+			return model.ApplyResult{}, err
+		}
+		if baseSHA == "" {
+			baseSHA = resolvedBase
+		}
+		matchesBase, err := g.stagedMatchesBase(ctx, resolvedBase, orphan, res)
+		if err != nil {
+			return model.ApplyResult{}, err
+		}
+		if matchesBase {
+			if !dryRun {
+				now := g.now()
+				ts := g.ensureTargetState(target, prev, now)
+				ts.BaseSHA = baseSHA
+				ts.Status = "clean"
+				ts.Digest = res.Digest
+				ts.Skills = append([]string(nil), res.Skills...)
+				ts.FileCount = res.FileCount
+				ts.TotalBytes = res.TotalBytes
+				ts.LastSeen = now
+				ts.LastSynced = now
+				ts.MissingSince = time.Time{}
+				ts.LastError = ""
+			}
+			return model.ApplyResult{
+				Status:     "clean",
+				Changed:    false,
+				DryRun:     dryRun,
+				Skills:     res.Skills,
+				FileCount:  res.FileCount,
+				TotalBytes: res.TotalBytes,
+				Digest:     res.Digest,
+			}, nil
+		}
+	}
+
+	changed := prev == nil || prev.Digest != res.Digest || !wtExists || !destExists
+
 	if dryRun {
+		status := "unchanged"
+		if changed {
+			status = "synced"
+		}
 		return model.ApplyResult{
 			DestPath:   dest,
 			Branch:     branch,
 			CommitSHA:  commitSHA,
+			Status:     status,
 			Changed:    changed,
 			DryRun:     true,
 			Skills:     res.Skills,
@@ -264,7 +372,14 @@ func (g *GitWorktreeSink) Apply(
 	}
 
 	if changed {
-		ensuredBase, err := g.ensureWorktree(ctx, target)
+		// Guard against overwriting unexpected manual edits inside an existing managed worktree.
+		if wtExists {
+			if err := g.checkWorktreeClean(ctx, wtPath); err != nil {
+				return model.ApplyResult{}, err
+			}
+		}
+
+		ensuredBase, err := g.ensureWorktree(ctx, target, baseSHA)
 		if err != nil {
 			return model.ApplyResult{}, err
 		}
@@ -287,6 +402,219 @@ func (g *GitWorktreeSink) Apply(
 	}
 
 	now := g.now()
+	ts := g.ensureTargetState(target, prev, now)
+	ts.DestPath = dest
+	ts.Branch = branch
+	ts.WorktreePath = wtPath
+	ts.BaseSHA = baseSHA
+	ts.CommitSHA = commitSHA
+	if res.FileCount == 0 {
+		ts.Status = "empty"
+	} else {
+		ts.Status = "active"
+	}
+	ts.Digest = res.Digest
+	ts.Skills = append([]string(nil), res.Skills...)
+	ts.FileCount = res.FileCount
+	ts.TotalBytes = res.TotalBytes
+	ts.LastSeen = now
+	ts.LastSynced = now
+	ts.MissingSince = time.Time{}
+	if changed {
+		ts.LastChanged = now
+	}
+	ts.LastError = ""
+
+	status := "unchanged"
+	if res.FileCount == 0 {
+		status = "empty"
+	} else if changed {
+		status = "synced"
+	}
+
+	return model.ApplyResult{
+		DestPath:   dest,
+		Branch:     branch,
+		CommitSHA:  commitSHA,
+		Status:     status,
+		Changed:    changed,
+		DryRun:     false,
+		Skills:     res.Skills,
+		FileCount:  res.FileCount,
+		TotalBytes: res.TotalBytes,
+		Digest:     res.Digest,
+	}, nil
+}
+
+// MarkMissing tracks disappearance for target. Ephemeral (sbx) targets are finalized once they
+// remain missing for at least grace_period; long-lived host targets never auto-finalize.
+func (g *GitWorktreeSink) MarkMissing(ctx context.Context, target model.TargetSpec, reason string, dryRun bool) (string, error) {
+	if dryRun {
+		return "missing", nil
+	}
+	now := g.now()
+	wtPath := g.WorktreePath(target)
+	dest := g.DestPath(target)
+	branch := g.BranchName(target)
+
+	ts := g.state.Targets[target.ID]
+	if ts == nil {
+		ts = &state.TargetState{
+			ID:           target.ID,
+			Kind:         target.Kind,
+			Name:         target.Name,
+			Sandbox:      target.Sandbox,
+			Profile:      target.Profile,
+			SourcePath:   target.Path,
+			MissingSince: now,
+		}
+		g.state.Targets[target.ID] = ts
+	}
+
+	// Already finalized targets stay in their terminal review/pruned state.
+	if ts.Status == "ready_for_review" || ts.Status == "pruned" {
+		ts.LastSynced = now
+		return ts.Status, nil
+	}
+
+	ts.Kind = target.Kind
+	ts.Name = target.Name
+	ts.Sandbox = target.Sandbox
+	ts.Profile = target.Profile
+	ts.SourcePath = target.Path
+	if ts.MissingSince.IsZero() {
+		ts.MissingSince = now
+	}
+
+	// Checkpoint any stray uncommitted changes inside an existing worktree before marking missing.
+	if _, err := os.Stat(filepath.Join(wtPath, ".git")); err == nil {
+		msg := fmt.Sprintf("espionage: checkpoint %s (target missing)", target.ID)
+		if sha, err := g.stageAndCommit(ctx, wtPath, ts.BaseSHA, msg, false); err == nil && sha != "" {
+			ts.CommitSHA = sha
+		}
+		if ts.DestPath == "" {
+			ts.DestPath = dest
+		}
+		if ts.Branch == "" {
+			ts.Branch = branch
+		}
+		if ts.WorktreePath == "" {
+			ts.WorktreePath = wtPath
+		}
+	}
+
+	ts.Status = "missing"
+	ts.LastSynced = now
+	ts.LastError = reason
+
+	// Only ephemeral sbx targets participate in grace-period finalization.
+	if target.Kind == model.KindSbx && now.Sub(ts.MissingSince) >= g.gracePeriod {
+		if err := g.finalizeTarget(ctx, target, ts, now); err != nil {
+			return "missing", err
+		}
+		return ts.Status, nil
+	}
+
+	return "missing", nil
+}
+
+// Prune removes worktrees, branches, and state entries matching opts.
+func (g *GitWorktreeSink) Prune(ctx context.Context, opts PruneOptions) ([]model.PruneEntry, error) {
+	if !opts.DryRun {
+		fl, err := lock.Acquire(g.LockPath())
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = fl.Release() }()
+		// Reload state under lock so we don't clobber concurrent updates.
+		st, err := state.Load(g.statePath)
+		if err != nil {
+			return nil, err
+		}
+		g.state = st
+	}
+
+	baseRef := g.baseBranch
+	if baseRef == "" {
+		if head, _, err := runGit(ctx, g.gitBin, g.repoRoot, "rev-parse", "--verify", "HEAD^{commit}"); err == nil {
+			baseRef = strings.TrimSpace(head)
+		}
+	}
+
+	ids := make([]string, 0, len(g.state.Targets))
+	for id := range g.state.Targets {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	var entries []model.PruneEntry
+	for _, id := range ids {
+		if opts.TargetID != "" && id != opts.TargetID {
+			continue
+		}
+		ts := g.state.Targets[id]
+
+		prunable, reason := g.shouldPrune(ctx, ts, baseRef, opts)
+		if !prunable {
+			continue
+		}
+
+		entry := model.PruneEntry{
+			TargetID:     id,
+			Branch:       ts.Branch,
+			WorktreePath: ts.WorktreePath,
+			Reason:       reason,
+			DryRun:       opts.DryRun,
+		}
+
+		if !opts.DryRun {
+			if ts.WorktreePath != "" {
+				if _, err := os.Stat(ts.WorktreePath); err == nil {
+					if err := g.removeWorktree(ctx, ts.WorktreePath); err != nil {
+						return entries, err
+					}
+					entry.RemovedWorktree = true
+				}
+			}
+			if ts.Branch != "" && g.branchExists(ctx, ts.Branch) {
+				if _, stderr, err := runGit(ctx, g.gitBin, g.repoRoot, "branch", "-D", ts.Branch); err != nil {
+					return entries, fmt.Errorf("delete branch %q: %w (%s)", ts.Branch, err, stderr)
+				}
+				entry.RemovedBranch = true
+			}
+			delete(g.state.Targets, id)
+		} else {
+			if ts.WorktreePath != "" {
+				if _, err := os.Stat(ts.WorktreePath); err == nil {
+					entry.RemovedWorktree = true
+				}
+			}
+			if ts.Branch != "" && g.branchExists(ctx, ts.Branch) {
+				entry.RemovedBranch = true
+			}
+		}
+
+		entries = append(entries, entry)
+	}
+
+	if !opts.DryRun && len(entries) > 0 {
+		if err := state.Save(g.statePath, g.state); err != nil {
+			return entries, err
+		}
+	}
+
+	return entries, nil
+}
+
+// Flush persists state.json atomically to disk.
+func (g *GitWorktreeSink) Flush(dryRun bool) error {
+	if dryRun {
+		return nil
+	}
+	return state.Save(g.statePath, g.state)
+}
+
+func (g *GitWorktreeSink) ensureTargetState(target model.TargetSpec, prev *state.TargetState, now time.Time) *state.TargetState {
 	ts := prev
 	if ts == nil {
 		ts = &state.TargetState{
@@ -303,104 +631,290 @@ func (g *GitWorktreeSink) Apply(
 	ts.Sandbox = target.Sandbox
 	ts.Profile = target.Profile
 	ts.SourcePath = target.Path
-	ts.DestPath = dest
-	ts.Branch = branch
-	ts.WorktreePath = wtPath
-	ts.BaseSHA = baseSHA
-	ts.CommitSHA = commitSHA
-	if res.FileCount == 0 {
-		ts.Status = "empty"
-	} else {
-		ts.Status = "synced"
-	}
-	ts.Digest = res.Digest
-	ts.Skills = append([]string(nil), res.Skills...)
-	ts.FileCount = res.FileCount
-	ts.TotalBytes = res.TotalBytes
-	ts.LastSeen = now
-	ts.LastSynced = now
-	if changed {
-		ts.LastChanged = now
-	}
-	ts.LastError = ""
-
-	return model.ApplyResult{
-		DestPath:   dest,
-		Branch:     branch,
-		CommitSHA:  commitSHA,
-		Changed:    changed,
-		DryRun:     false,
-		Skills:     res.Skills,
-		FileCount:  res.FileCount,
-		TotalBytes: res.TotalBytes,
-		Digest:     res.Digest,
-	}, nil
+	return ts
 }
 
-// MarkMissing preserves the worktree and branch when a target disappears and commits any
-// leftover staged/unstaged changes inside the target's worktree subdirectory.
-func (g *GitWorktreeSink) MarkMissing(ctx context.Context, target model.TargetSpec, reason string, dryRun bool) error {
-	if dryRun {
+func (g *GitWorktreeSink) finalizeTarget(ctx context.Context, target model.TargetSpec, ts *state.TargetState, now time.Time) error {
+	branch := ts.Branch
+	if branch == "" {
+		branch = g.BranchName(target)
+	}
+	wtPath := ts.WorktreePath
+	if wtPath == "" {
+		wtPath = g.WorktreePath(target)
+	}
+
+	if !g.branchExists(ctx, branch) {
+		ts.Status = "pruned"
+		ts.FinalizedAt = now
+		ts.Branch = ""
+		ts.WorktreePath = ""
+		ts.CommitSHA = ""
 		return nil
 	}
-	now := g.now()
-	wtPath := g.WorktreePath(target)
-	dest := g.DestPath(target)
-	branch := g.BranchName(target)
 
-	ts := g.state.Targets[target.ID]
-	if ts == nil {
-		ts = &state.TargetState{
-			ID:           target.ID,
-			DestPath:     dest,
-			Branch:       branch,
-			WorktreePath: wtPath,
+	hasDiff, err := g.branchHasNetDiff(ctx, ts.BaseSHA, branch)
+	if err != nil {
+		return err
+	}
+
+	if !hasDiff {
+		if _, err := os.Stat(wtPath); err == nil {
+			if err := g.removeWorktree(ctx, wtPath); err != nil {
+				return err
+			}
 		}
-		g.state.Targets[target.ID] = ts
+		if _, stderr, err := runGit(ctx, g.gitBin, g.repoRoot, "branch", "-D", branch); err != nil {
+			return fmt.Errorf("delete clean branch %q: %w (%s)", branch, err, stderr)
+		}
+		ts.Status = "pruned"
+		ts.FinalizedAt = now
+		ts.Branch = ""
+		ts.WorktreePath = ""
+		ts.CommitSHA = ""
+		return nil
 	}
 
-	if _, err := os.Stat(filepath.Join(wtPath, ".git")); err == nil {
-		msg := fmt.Sprintf("espionage: finalize %s (target missing)", target.ID)
-		if sha, err := g.stageAndCommit(ctx, wtPath, ts.BaseSHA, msg, false); err == nil && sha != "" {
-			ts.CommitSHA = sha
+	// Non-empty net diff: optionally squash multiple commits ahead of baseSHA into one clean review commit.
+	if g.finalizeSquash && ts.BaseSHA != "" {
+		countOut, _, err := runGit(ctx, g.gitBin, g.repoRoot, "rev-list", "--count", ts.BaseSHA+".."+branch)
+		if err == nil {
+			if n, convErr := strconv.Atoi(strings.TrimSpace(countOut)); convErr == nil && n > 1 {
+				if _, err := g.ensureWorktree(ctx, target, ts.BaseSHA); err != nil {
+					return err
+				}
+				if _, stderr, err := runGit(ctx, g.gitBin, wtPath, "reset", "--soft", ts.BaseSHA); err != nil {
+					return fmt.Errorf("soft-reset %q for squash: %w (%s)", wtPath, err, stderr)
+				}
+				reviewMsg := fmt.Sprintf("espionage: review %s (%d skills, %d files)", target.ID, len(ts.Skills), ts.FileCount)
+				args := []string{"-c", "commit.gpgsign=false"}
+				if !g.hasGitIdentity(ctx, wtPath) {
+					args = append(args, "-c", "user.name=espionage", "-c", "user.email=espionage@localhost")
+				}
+				args = append(args, "commit", "-m", reviewMsg)
+				if _, stderr, err := runGit(ctx, g.gitBin, wtPath, args...); err != nil {
+					return fmt.Errorf("create squashed review commit in %q: %w (%s)", wtPath, err, stderr)
+				}
+				if head, _, err := runGit(ctx, g.gitBin, wtPath, "rev-parse", "--verify", "HEAD^{commit}"); err == nil {
+					ts.CommitSHA = strings.TrimSpace(head)
+				}
+			}
 		}
 	}
 
-	ts.Kind = target.Kind
-	ts.Name = target.Name
-	ts.Sandbox = target.Sandbox
-	ts.Profile = target.Profile
-	ts.SourcePath = target.Path
-	if ts.DestPath == "" {
-		ts.DestPath = dest
+	// Remove the worktree checkout unless configured to keep it, preserving the git branch.
+	if !g.finalizeKeepWorktree {
+		if _, err := os.Stat(wtPath); err == nil {
+			if err := g.removeWorktree(ctx, wtPath); err != nil {
+				return err
+			}
+		}
+		ts.WorktreePath = ""
 	}
-	if ts.Branch == "" {
-		ts.Branch = branch
-	}
-	if ts.WorktreePath == "" {
-		ts.WorktreePath = wtPath
-	}
-	ts.Status = "missing"
-	ts.LastSynced = now
-	ts.LastError = reason
+
+	ts.Branch = branch
+	ts.Status = "ready_for_review"
+	ts.FinalizedAt = now
 	return nil
 }
 
-// Flush persists state.json atomically to disk.
-func (g *GitWorktreeSink) Flush(dryRun bool) error {
-	if dryRun {
-		return nil
+func (g *GitWorktreeSink) shouldPrune(ctx context.Context, ts *state.TargetState, baseRef string, opts PruneOptions) (bool, string) {
+	if opts.TargetID != "" {
+		return true, "explicitly requested"
 	}
-	return state.Save(g.statePath, g.state)
+	if opts.AllFinalized {
+		if ts.Status == "ready_for_review" || ts.Status == "pruned" {
+			return true, "finalized"
+		}
+		return false, ""
+	}
+	// Default: --merged mode.
+	if ts.Status == "pruned" && ts.Branch == "" {
+		return true, "already pruned"
+	}
+	if ts.Branch == "" {
+		return false, ""
+	}
+	if !g.branchExists(ctx, ts.Branch) {
+		return true, "branch already deleted"
+	}
+	if baseRef != "" {
+		if _, _, err := runGit(ctx, g.gitBin, g.repoRoot, "merge-base", "--is-ancestor", ts.Branch, baseRef); err == nil {
+			return true, fmt.Sprintf("merged into %s", baseRef)
+		}
+	}
+	return false, ""
 }
 
-func (g *GitWorktreeSink) ensureWorktree(ctx context.Context, target model.TargetSpec) (baseSHA string, err error) {
+func (g *GitWorktreeSink) branchExists(ctx context.Context, branch string) bool {
+	if strings.TrimSpace(branch) == "" {
+		return false
+	}
+	_, _, err := runGit(ctx, g.gitBin, g.repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	return err == nil
+}
+
+func (g *GitWorktreeSink) branchHasNetDiff(ctx context.Context, baseSHA, branch string) (bool, error) {
+	if strings.TrimSpace(baseSHA) == "" {
+		// No pinned base SHA: treat as having changes if branch resolves to a commit with any files.
+		return true, nil
+	}
+	args := []string{"diff", "--quiet", baseSHA, branch}
+	if g.relSubdir != "." {
+		args = append(args, "--", g.relSubdir)
+	}
+	_, stderr, err := runGit(ctx, g.gitBin, g.repoRoot, args...)
+	if err == nil {
+		return false, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return true, nil
+	}
+	return false, fmt.Errorf("diff %s..%s: %w (%s)", baseSHA, branch, err, stderr)
+}
+
+func (g *GitWorktreeSink) stagedMatchesBase(ctx context.Context, baseSHA string, orphan bool, res model.ExtractResult) (bool, error) {
+	if orphan || baseSHA == "" {
+		return res.FileCount == 0, nil
+	}
+
+	slashSub := filepath.ToSlash(g.relSubdir)
+	if g.relSubdir != "." {
+		if _, _, err := runGit(ctx, g.gitBin, g.repoRoot, "cat-file", "-e", baseSHA+":"+slashSub); err != nil {
+			// Subdirectory does not exist at baseSHA: matches base only when scraped tree is empty.
+			return res.FileCount == 0, nil
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "espionage-base-*")
+	if err != nil {
+		return false, fmt.Errorf("create temp dir for base comparison: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	args := []string{"-C", g.repoRoot, "archive", "--format=tar", baseSHA}
+	if g.relSubdir != "." {
+		args = append(args, "--", slashSub)
+	}
+	cmd := exec.CommandContext(ctx, g.gitBin, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return false, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return false, fmt.Errorf("start git archive: %w", err)
+	}
+
+	extractErr := extractArchiveSubdir(stdout, tmpDir, slashSub)
+	_, _ = io.Copy(io.Discard, stdout)
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		return false, fmt.Errorf("git archive %s: %w (%s)", baseSHA, waitErr, strings.TrimSpace(stderr.String()))
+	}
+	if extractErr != nil {
+		return false, fmt.Errorf("extract base archive: %w", extractErr)
+	}
+
+	baseSummary, err := tree.Scan(tmpDir, g.exclude)
+	if err != nil {
+		return false, fmt.Errorf("scan base tree: %w", err)
+	}
+	return baseSummary.Digest == res.Digest, nil
+}
+
+func extractArchiveSubdir(r io.Reader, destRoot, slashSubdir string) error {
+	tr := tar.NewReader(r)
+	prefix := ""
+	if slashSubdir != "" && slashSubdir != "." {
+		prefix = strings.Trim(slashSubdir, "/") + "/"
+	}
+
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		name := strings.TrimPrefix(filepath.ToSlash(hdr.Name), "./")
+		name = strings.Trim(name, "/")
+		if prefix != "" {
+			if name == strings.TrimSuffix(prefix, "/") {
+				continue
+			}
+			if !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			name = strings.TrimPrefix(name, prefix)
+		}
+		if name == "" || name == "." {
+			continue
+		}
+		dstPath := filepath.Join(destRoot, filepath.FromSlash(name))
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(dstPath, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+				return err
+			}
+			safePerm := (os.FileMode(hdr.Mode) & 0o777) | 0o600
+			out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, safePerm)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(out, tr)
+			closeErr := out.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		}
+	}
+}
+
+func (g *GitWorktreeSink) checkWorktreeClean(ctx context.Context, wtPath string) error {
+	out, stderr, err := runGit(ctx, g.gitBin, wtPath, "status", "--porcelain")
+	if err != nil {
+		return fmt.Errorf("check git status in worktree %q: %w (%s)", wtPath, err, stderr)
+	}
+	if strings.TrimSpace(out) != "" {
+		return fmt.Errorf("worktree %q has uncommitted manual changes; commit or discard them before syncing", wtPath)
+	}
+	return nil
+}
+
+func (g *GitWorktreeSink) removeWorktree(ctx context.Context, wtPath string) error {
+	_, stderr, err := runGit(ctx, g.gitBin, g.repoRoot, "worktree", "remove", "--force", wtPath)
+	if err != nil {
+		// Fall back to direct removal + prune if worktree metadata was already stale.
+		if rmErr := os.RemoveAll(wtPath); rmErr != nil {
+			return fmt.Errorf("remove worktree %q: %w (%s)", wtPath, err, stderr)
+		}
+		_, _, _ = runGit(ctx, g.gitBin, g.repoRoot, "worktree", "prune")
+	}
+	return nil
+}
+
+func (g *GitWorktreeSink) ensureWorktree(ctx context.Context, target model.TargetSpec, pinnedBase string) (baseSHA string, err error) {
 	wtPath := g.WorktreePath(target)
 	branch := g.BranchName(target)
 
 	// Reuse existing worktree if already initialized.
 	if _, err := os.Stat(filepath.Join(wtPath, ".git")); err == nil {
 		if _, _, err := runGit(ctx, g.gitBin, wtPath, "rev-parse", "--is-inside-work-tree"); err == nil {
+			if pinnedBase != "" {
+				return pinnedBase, nil
+			}
 			head, _, _ := runGit(ctx, g.gitBin, wtPath, "rev-parse", "--verify", "HEAD^{commit}")
 			return strings.TrimSpace(head), nil
 		}
@@ -414,18 +928,25 @@ func (g *GitWorktreeSink) ensureWorktree(ctx context.Context, target model.Targe
 	_, _, _ = runGit(ctx, g.gitBin, g.repoRoot, "worktree", "prune")
 
 	// If the branch already exists in the repo, attach it directly.
-	if _, _, err := runGit(ctx, g.gitBin, g.repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+	if g.branchExists(ctx, branch) {
 		if _, stderr, err := runGit(ctx, g.gitBin, g.repoRoot, "worktree", "add", wtPath, branch); err != nil {
 			return "", fmt.Errorf("attach worktree for branch %q at %q: %w (%s)", branch, wtPath, err, stderr)
+		}
+		if pinnedBase != "" {
+			return pinnedBase, nil
 		}
 		head, _, _ := runGit(ctx, g.gitBin, wtPath, "rev-parse", "--verify", "HEAD^{commit}")
 		return strings.TrimSpace(head), nil
 	}
 
-	// Resolve base commit for a new branch, falling back to --orphan on an unborn repository.
-	resolvedBase, orphan, err := g.resolveBaseCommit(ctx)
-	if err != nil {
-		return "", err
+	// Resolve base commit for a new branch, falling back to an empty-tree root commit on unborn repos.
+	resolvedBase := pinnedBase
+	orphan := false
+	if resolvedBase == "" {
+		resolvedBase, orphan, err = g.resolveBaseCommit(ctx)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	if orphan {
@@ -451,7 +972,7 @@ func (g *GitWorktreeSink) resolveBaseCommit(ctx context.Context) (sha string, or
 		if err == nil {
 			return strings.TrimSpace(out), false, nil
 		}
-		// If the repository itself has no commits yet, allow creating an orphan worktree branch.
+		// If the repository itself has no commits yet, allow creating an empty-tree root branch.
 		if _, _, headErr := runGit(ctx, g.gitBin, g.repoRoot, "rev-parse", "--verify", "HEAD^{commit}"); headErr != nil {
 			return "", true, nil
 		}

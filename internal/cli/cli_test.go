@@ -108,6 +108,26 @@ func TestCLIGitSinkSubdir(t *testing.T) {
 	if !strings.Contains(stdout.String(), "BRANCH") || !strings.Contains(stdout.String(), "espionage/host/skills-src") {
 		t.Errorf("expected BRANCH column in status output, got:\n%s", stdout.String())
 	}
+
+	// Verify `espionage scout --no-sbx` discovers configured host target cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"scout", "--config", cfgPath, "--no-sbx"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("scout failed (code %d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "skills-src") || !strings.Contains(stdout.String(), "yes") {
+		t.Errorf("expected configured skills-src in scout output, got:\n%s", stdout.String())
+	}
+
+	// Verify `espionage prune --target ... --dry-run` previews pruning without deleting.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"prune", "--config", cfgPath, "--target", "host/skills-src", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("prune dry-run failed (code %d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "espionage/host/skills-src") {
+		t.Errorf("expected branch in prune dry-run output, got:\n%s", stdout.String())
+	}
 }
 
 func quoteJSON(s string) string {

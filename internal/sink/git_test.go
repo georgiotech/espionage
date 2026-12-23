@@ -6,10 +6,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"espionage/internal/model"
 	"espionage/internal/state"
+	"espionage/internal/tree"
 )
+
+func boolP(v bool) *bool               { return &v }
+func durP(v time.Duration) *time.Duration { return &v }
 
 func TestGitSinkRejectsNonGitDir(t *testing.T) {
 	nonRepo := t.TempDir()
@@ -70,7 +75,6 @@ func TestGitSinkUnbornRepoAtRoot(t *testing.T) {
 		t.Fatalf("Flush failed: %v", err)
 	}
 
-	// Ensure .git pointer survived mirroring at worktree root and main repo stayed untouched.
 	if _, err := os.Stat(filepath.Join(gs.WorktreePath(target), ".git")); err != nil {
 		t.Fatalf("expected .git pointer in worktree root: %v", err)
 	}
@@ -83,47 +87,130 @@ func TestGitSinkUnbornRepoAtRoot(t *testing.T) {
 	}
 }
 
-func TestGitSinkSubdirectoryAndCommitModes(t *testing.T) {
+func TestGitSinkLazyWorktreeAndDirtyGuard(t *testing.T) {
 	ctx := context.Background()
-	repoDir := t.TempDir()
-	if _, stderr, err := runGit(ctx, "git", repoDir, "init"); err != nil {
-		t.Fatalf("git init failed: %v (%s)", err, stderr)
-	}
-	writeTestFile(t, filepath.Join(repoDir, "README.md"), "# mixin repo\n")
-	writeTestFile(t, filepath.Join(repoDir, "spec.yaml"), "kind: mixin\n")
-	if _, stderr, err := runGit(ctx, "git", repoDir, "add", "-A"); err != nil {
-		t.Fatalf("git add failed: %v (%s)", err, stderr)
-	}
-	if _, stderr, err := runGit(ctx, "git", repoDir,
-		"-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
-		"commit", "-m", "initial commit",
-	); err != nil {
-		t.Fatalf("initial git commit failed: %v (%s)", err, stderr)
-	}
-	baseSHAOut, _, err := runGit(ctx, "git", repoDir, "rev-parse", "HEAD")
-	if err != nil {
-		t.Fatalf("rev-parse HEAD failed: %v", err)
-	}
-	baseSHA := strings.TrimSpace(baseSHAOut)
+	repoDir := initTestGitRepo(t, map[string]string{
+		"README.md":          "# skills repo\n",
+		"skills/a/SKILL.md":  "# skill a\n",
+	})
 
-	// Target directory is a not-yet-created nested subdirectory inside the repo.
-	nestedTargetDir := filepath.Join(repoDir, "files", "home", ".hermes", "skills")
 	wtDir := filepath.Join(t.TempDir(), "worktrees")
-
 	gs, err := NewGit(ctx, GitOptions{
-		TargetDir:    nestedTargetDir,
-		WorktreesDir: wtDir,
-		CommitMode:   "amend",
+		TargetDir:     filepath.Join(repoDir, "skills"),
+		WorktreesDir:  wtDir,
+		LazyWorktrees: boolP(true),
 	})
 	if err != nil {
 		t.Fatalf("NewGit failed: %v", err)
 	}
-	wantRel := filepath.Join("files", "home", ".hermes", "skills")
-	if gs.RelSubdir() != wantRel {
-		t.Fatalf("RelSubdir() = %q, want %q", gs.RelSubdir(), wantRel)
-	}
 
 	target := model.TargetSpec{
+		ID:      "sbx/hermes-clean/default",
+		Kind:    model.KindSbx,
+		Name:    "hermes-clean-default",
+		Sandbox: "hermes-clean",
+		Profile: "default",
+		Path:    "/home/agent/.hermes/skills/",
+	}
+
+	// Stage identical content to base_sha:skills -> should stay clean with zero worktree/branch!
+	stageClean := t.TempDir()
+	writeTestFile(t, filepath.Join(stageClean, "a", "SKILL.md"), "# skill a\n")
+	sumClean, err := tree.Scan(stageClean, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res1, err := gs.Apply(ctx, target, stageClean, model.ExtractResult{
+		Found:      true,
+		Skills:     sumClean.Skills,
+		FileCount:  sumClean.FileCount,
+		TotalBytes: sumClean.TotalBytes,
+		Digest:     sumClean.Digest,
+	}, false)
+	if err != nil {
+		t.Fatalf("lazy Apply failed: %v", err)
+	}
+	if res1.Status != "clean" || res1.Changed {
+		t.Fatalf("expected clean unchanged result, got %+v", res1)
+	}
+	if gs.branchExists(ctx, gs.BranchName(target)) {
+		t.Fatalf("expected no branch to be created for clean lazy target")
+	}
+	if _, err := os.Stat(gs.WorktreePath(target)); !os.IsNotExist(err) {
+		t.Fatalf("expected no worktree directory for clean lazy target")
+	}
+
+	// Now skill changes -> worktree & branch materialize!
+	stageDirty := t.TempDir()
+	writeTestFile(t, filepath.Join(stageDirty, "a", "SKILL.md"), "# skill a v2\n")
+	sumDirty, err := tree.Scan(stageDirty, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := gs.Apply(ctx, target, stageDirty, model.ExtractResult{
+		Found:      true,
+		Skills:     sumDirty.Skills,
+		FileCount:  sumDirty.FileCount,
+		TotalBytes: sumDirty.TotalBytes,
+		Digest:     sumDirty.Digest,
+	}, false)
+	if err != nil {
+		t.Fatalf("divergent Apply failed: %v", err)
+	}
+	if !res2.Changed || res2.Branch == "" || res2.CommitSHA == "" {
+		t.Fatalf("expected materialized branch & commit, got %+v", res2)
+	}
+
+	// Manual edit inside managed worktree must trigger dirty-worktree guard.
+	writeTestFile(t, filepath.Join(gs.WorktreePath(target), "skills", "manual.txt"), "uncommitted\n")
+	stageNext := t.TempDir()
+	writeTestFile(t, filepath.Join(stageNext, "a", "SKILL.md"), "# skill a v3\n")
+	sumNext, err := tree.Scan(stageNext, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = gs.Apply(ctx, target, stageNext, model.ExtractResult{
+		Found:     true,
+		Skills:    sumNext.Skills,
+		FileCount: sumNext.FileCount,
+		Digest:    sumNext.Digest,
+	}, false)
+	if err == nil || !strings.Contains(err.Error(), "uncommitted manual changes") {
+		t.Fatalf("expected dirty-worktree protection error, got %v", err)
+	}
+}
+
+func TestGitSinkFinalizationSquashAndPrune(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestGitRepo(t, map[string]string{
+		"README.md": "# repo\n",
+		"spec.yaml": "kind: mixin\n",
+	})
+	baseSHAOut, _, err := runGit(ctx, "git", repoDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseSHA := strings.TrimSpace(baseSHAOut)
+
+	now := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	wtDir := filepath.Join(t.TempDir(), "worktrees")
+	nestedDir := filepath.Join(repoDir, "files", "home", ".hermes", "skills")
+
+	gs, err := NewGit(ctx, GitOptions{
+		TargetDir:            nestedDir,
+		WorktreesDir:         wtDir,
+		CommitMode:           "commit",
+		GracePeriod:          durP(2 * time.Hour),
+		FinalizeSquash:       boolP(true),
+		FinalizeKeepWorktree: boolP(false),
+	})
+	if err != nil {
+		t.Fatalf("NewGit failed: %v", err)
+	}
+	gs.now = func() time.Time { return now }
+
+	sbxTarget := model.TargetSpec{
 		ID:      "sbx/hermes-1/default",
 		Kind:    model.KindSbx,
 		Name:    "hermes-1-default",
@@ -131,92 +218,120 @@ func TestGitSinkSubdirectoryAndCommitModes(t *testing.T) {
 		Profile: "default",
 		Path:    "/home/agent/.hermes/skills/",
 	}
+	hostTarget := model.TargetSpec{
+		ID:   "host/agy-global",
+		Kind: model.KindHost,
+		Name: "agy-global",
+		Path: "/fake/agy",
+	}
 
-	// First sync.
+	// Create 2 incremental commits on sbxTarget and 1 commit on hostTarget.
 	stage1 := t.TempDir()
 	writeTestFile(t, filepath.Join(stage1, "web", "SKILL.md"), "# web v1\n")
-	res1, err := gs.Apply(ctx, target, stage1, model.ExtractResult{
-		Found:     true,
-		Skills:    []string{"web"},
-		FileCount: 1,
-		Digest:    "d1",
-	}, false)
+	if _, err := gs.Apply(ctx, sbxTarget, stage1, model.ExtractResult{Found: true, Skills: []string{"web"}, FileCount: 1, Digest: "d1"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gs.Apply(ctx, hostTarget, stage1, model.ExtractResult{Found: true, Skills: []string{"web"}, FileCount: 1, Digest: "d1"}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	stage2 := t.TempDir()
+	writeTestFile(t, filepath.Join(stage2, "web", "SKILL.md"), "# web v2\n")
+	if _, err := gs.Apply(ctx, sbxTarget, stage2, model.ExtractResult{Found: true, Skills: []string{"web"}, FileCount: 1, Digest: "d2"}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// First miss at T+0: within grace period -> still "missing", worktree still present.
+	status, err := gs.MarkMissing(ctx, sbxTarget, "sandbox removed", false)
+	if err != nil || status != "missing" {
+		t.Fatalf("expected missing at T+0, got (%q, %v)", status, err)
+	}
+	if _, err := gs.MarkMissing(ctx, hostTarget, "unmounted", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance clock past grace_period (T+3h).
+	now = now.Add(3 * time.Hour)
+
+	// Host target is non-ephemeral: must remain "missing" and keep worktree/branch!
+	hostStatus, err := gs.MarkMissing(ctx, hostTarget, "unmounted", false)
+	if err != nil || hostStatus != "missing" {
+		t.Fatalf("expected host target to remain missing, got (%q, %v)", hostStatus, err)
+	}
+	if _, err := os.Stat(gs.WorktreePath(hostTarget)); err != nil {
+		t.Fatalf("expected host worktree to be preserved: %v", err)
+	}
+
+	// Ephemeral sbx target past grace_period: squashes 2 commits -> 1 commit, removes worktree, keeps branch!
+	sbxStatus, err := gs.MarkMissing(ctx, sbxTarget, "sandbox removed", false)
+	if err != nil || sbxStatus != "ready_for_review" {
+		t.Fatalf("expected ready_for_review after grace period, got (%q, %v)", sbxStatus, err)
+	}
+	if _, err := os.Stat(gs.WorktreePath(sbxTarget)); !os.IsNotExist(err) {
+		t.Fatalf("expected finalized worktree to be removed when finalize_keep_worktree=false")
+	}
+	branch := gs.BranchName(sbxTarget)
+	if !gs.branchExists(ctx, branch) {
+		t.Fatalf("expected review branch %q to be preserved", branch)
+	}
+	countOut, _, err := runGit(ctx, "git", repoDir, "rev-list", "--count", baseSHA+".."+branch)
 	if err != nil {
-		t.Fatalf("first Apply failed: %v", err)
+		t.Fatal(err)
 	}
-	if !res1.Changed || res1.CommitSHA == "" || res1.CommitSHA == baseSHA {
-		t.Fatalf("expected new commit off baseSHA %s, got %+v", baseSHA, res1)
-	}
-
-	// Verify unrelated repo files remain intact in the worktree.
-	if _, err := os.Stat(filepath.Join(gs.WorktreePath(target), "spec.yaml")); err != nil {
-		t.Fatalf("expected spec.yaml to remain intact in worktree: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(res1.DestPath, "web", "SKILL.md")); err != nil {
-		t.Fatalf("expected web/SKILL.md inside nested target dir: %v", err)
-	}
-
-	// Second sync with same digest -> unchanged.
-	res2, err := gs.Apply(ctx, target, stage1, model.ExtractResult{
-		Found:     true,
-		Skills:    []string{"web"},
-		FileCount: 1,
-		Digest:    "d1",
-	}, false)
-	if err != nil {
-		t.Fatalf("second Apply failed: %v", err)
-	}
-	if res2.Changed {
-		t.Fatal("expected Changed=false on identical digest")
-	}
-
-	// Third sync with updated content -> amend keeps a single commit ahead of baseSHA.
-	stage3 := t.TempDir()
-	writeTestFile(t, filepath.Join(stage3, "web", "SKILL.md"), "# web v2\n")
-	res3, err := gs.Apply(ctx, target, stage3, model.ExtractResult{
-		Found:     true,
-		Skills:    []string{"web"},
-		FileCount: 1,
-		Digest:    "d2",
-	}, false)
-	if err != nil {
-		t.Fatalf("third Apply failed: %v", err)
-	}
-	if !res3.Changed || res3.CommitSHA == res1.CommitSHA {
-		t.Fatalf("expected amended commit SHA to change from %s, got %+v", res1.CommitSHA, res3)
-	}
-
-	revCount, _, err := runGit(ctx, "git", gs.WorktreePath(target), "rev-list", "--count", baseSHA+"..HEAD")
-	if err != nil {
-		t.Fatalf("rev-list failed: %v", err)
-	}
-	if strings.TrimSpace(revCount) != "1" {
-		t.Fatalf("amend mode commit count ahead of base = %q, want 1", strings.TrimSpace(revCount))
-	}
-
-	// Target disappears -> worktree & branch preserved, state updated.
-	if err := gs.MarkMissing(ctx, target, "sandbox stopped", false); err != nil {
-		t.Fatalf("MarkMissing failed: %v", err)
+	if strings.TrimSpace(countOut) != "1" {
+		t.Fatalf("expected squashed review branch to have 1 commit ahead of base, got %q", strings.TrimSpace(countOut))
 	}
 	if err := gs.Flush(false); err != nil {
-		t.Fatalf("Flush failed: %v", err)
+		t.Fatal(err)
 	}
 
+	// Verify state.json recorded ready_for_review.
 	loaded, err := state.Load(gs.StatePath())
 	if err != nil {
-		t.Fatalf("state.Load failed: %v", err)
+		t.Fatal(err)
 	}
-	ts := loaded.Targets[target.ID]
-	if ts == nil || ts.Status != "missing" || ts.Branch != "espionage/sbx/hermes-1/default" || ts.BaseSHA != baseSHA {
-		t.Fatalf("unexpected persisted state: %+v", ts)
+	if loaded.Targets[sbxTarget.ID].Status != "ready_for_review" {
+		t.Fatalf("unexpected persisted state: %+v", loaded.Targets[sbxTarget.ID])
 	}
 
-	// Main repo working tree must remain spotless (state.json is stored in wtDir, not repoDir).
-	mainStatus, _, err := runGit(ctx, "git", repoDir, "status", "--porcelain")
+	// Merge review branch into main, then run Prune(--merged) -> branch and state entry removed!
+	if _, stderr, err := runGit(ctx, "git", repoDir,
+		"-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+		"merge", "--no-ff", branch, "-m", "merge reviewed skill",
+	); err != nil {
+		t.Fatalf("git merge failed: %v (%s)", err, stderr)
+	}
+
+	pruned, err := gs.Prune(ctx, PruneOptions{Merged: true})
 	if err != nil {
-		t.Fatalf("git status failed: %v", err)
+		t.Fatalf("Prune failed: %v", err)
 	}
-	if strings.TrimSpace(mainStatus) != "" {
-		t.Fatalf("expected spotless main repo working tree, got:\n%s", mainStatus)
+	if len(pruned) != 1 || pruned[0].TargetID != sbxTarget.ID || !pruned[0].RemovedBranch {
+		t.Fatalf("unexpected prune entries: %+v", pruned)
 	}
+	if gs.branchExists(ctx, branch) {
+		t.Fatalf("expected merged branch %q to be deleted", branch)
+	}
+}
+
+func initTestGitRepo(t *testing.T, files map[string]string) string {
+	t.Helper()
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if _, stderr, err := runGit(ctx, "git", repoDir, "init"); err != nil {
+		t.Fatalf("git init failed: %v (%s)", err, stderr)
+	}
+	for rel, content := range files {
+		writeTestFile(t, filepath.Join(repoDir, filepath.FromSlash(rel)), content)
+	}
+	if _, stderr, err := runGit(ctx, "git", repoDir, "add", "-A"); err != nil {
+		t.Fatalf("git add failed: %v (%s)", err, stderr)
+	}
+	if _, stderr, err := runGit(ctx, "git", repoDir,
+		"-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+		"commit", "-m", "initial commit",
+	); err != nil {
+		t.Fatalf("initial commit failed: %v (%s)", err, stderr)
+	}
+	return repoDir
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"espionage/internal/exclude"
+	"espionage/internal/lock"
 	"espionage/internal/model"
 	"espionage/internal/sink"
 	"espionage/internal/source"
@@ -43,6 +44,16 @@ func New(sources []source.Source, s sink.Sink, matcher *exclude.Matcher, logger 
 
 // SyncOnce runs a single scrape pass across all targets.
 func (e *Engine) SyncOnce(ctx context.Context, targets []model.TargetSpec, dryRun bool) ([]model.SyncOutcome, error) {
+	if !dryRun {
+		if lockable, ok := e.sink.(sink.Lockable); ok {
+			fl, err := lock.Acquire(lockable.LockPath())
+			if err != nil {
+				return nil, fmt.Errorf("acquire sync lock: %w", err)
+			}
+			defer func() { _ = fl.Release() }()
+		}
+	}
+
 	outcomes := make([]model.SyncOutcome, 0, len(targets))
 	var errs []error
 
@@ -104,7 +115,8 @@ func (e *Engine) syncTarget(ctx context.Context, target model.TargetSpec, dryRun
 
 	if !res.Found {
 		e.logger.Debug("target missing", "target", target.ID, "reason", res.MissingReason)
-		if err := e.sink.MarkMissing(ctx, target, res.MissingReason, dryRun); err != nil {
+		status, err := e.sink.MarkMissing(ctx, target, res.MissingReason, dryRun)
+		if err != nil {
 			return model.SyncOutcome{
 				Target:   target,
 				Status:   "error",
@@ -112,9 +124,12 @@ func (e *Engine) syncTarget(ctx context.Context, target model.TargetSpec, dryRun
 				Duration: time.Since(start),
 			}, err
 		}
+		if status == "" {
+			status = "missing"
+		}
 		return model.SyncOutcome{
 			Target:   target,
-			Status:   "missing",
+			Status:   status,
 			Message:  res.MissingReason,
 			Duration: time.Since(start),
 		}, nil
@@ -131,11 +146,14 @@ func (e *Engine) syncTarget(ctx context.Context, target model.TargetSpec, dryRun
 		}, err
 	}
 
-	status := "unchanged"
-	if res.FileCount == 0 {
-		status = "empty"
-	} else if applyRes.Changed {
-		status = "synced"
+	status := applyRes.Status
+	if status == "" {
+		status = "unchanged"
+		if res.FileCount == 0 {
+			status = "empty"
+		} else if applyRes.Changed {
+			status = "synced"
+		}
 	}
 
 	e.logger.Info("scraped target",

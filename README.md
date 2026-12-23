@@ -17,14 +17,17 @@ When a target disappears (e.g., an `sbx` sandbox stops or is removed), `espionag
 Mirrors each target into `<output_dir>/host/<name>/` and `<output_dir>/sbx/<sandbox>/<profile>/`, storing metadata in `<output_dir>/state.json`.
 
 ### 2. Git Worktree Sink (`"sink": "git"`)
-Writes each target into its own **git worktree** and **branch** inside an **existing** git repository (`espionage` never runs `git init`):
+Writes each scraped skill set (each host agent and each `(sandbox, profile)`) into its own **git worktree** and **branch** inside an **existing** git repository (`espionage` never runs `git init`), all mapping onto the same canonical `<relSubdir>` so conflicting edits to the same skill surface as Git merge conflicts. See [spec.md](spec.md) for the full lifecycle specification.
 
-- **Subdirectory-aware:** `output_dir` can be the repo root *or* any subdirectory inside the repo (e.g., `/path/to/mixin-repo/files/home/.hermes/skills`). `espionage` discovers the enclosing repo via `git rev-parse --show-toplevel`, creates a worktree for each target, and mirrors scraped skills only into that relative subdirectory inside the worktree—leaving all other repo files untouched.
-- **Sensible defaults:**
-  - **Worktrees location:** `~/.local/share/espionage/worktrees/<repo-name>-<hash8>/<target-slug>/` (override via `git.worktrees_dir` or `--worktrees-dir`), keeping worktrees and `state.json` outside your main repo working tree.
-  - **Branch naming:** `espionage/<target-id>` (e.g., `espionage/host/agy-global`, `espionage/sbx/hermes-1/default`; override prefix via `git.branch_prefix` or `--branch-prefix`).
-  - **Base ref:** Branches from `git.base_branch` (or repo `HEAD` if unset). On a freshly `git init`'d repository with no commits yet, initializes a clean empty-tree root branch via git plumbing without touching the main working tree (works on macOS Apple Git as well as newer Git).
-  - **Commit mode:** `"commit"` (default, incremental commits when skills change) or `"amend"` (rolling single commit off base).
+- **Subdirectory-aware:** `output_dir` can be the repo root *or* any subdirectory inside the repo (e.g., `/path/to/mixin-repo/files/home/.hermes/skills`). Only that relative subdirectory is mirrored and staged inside each worktree.
+- **Configurable defaults under `git`:**
+  - `worktrees_dir`: `~/.local/share/espionage/worktrees/<repo-name>-<hash8>/` (keeps worktrees, `state.json`, and `espionage.lock` outside your main repo)
+  - `branch_prefix`: `"espionage"` (`espionage/<target-id>`)
+  - `lazy_worktrees`: `true` (only creates a worktree/branch once skills diverge from `base_sha:<relSubdir>`)
+  - `commit_mode`: `"commit"` (or `"amend"`)
+  - `grace_period`: `"2h"` (disappearance grace period for ephemeral `sbx` targets; host targets never auto-prune)
+  - `finalize_squash`: `true` (squashes WIP commits into a single review commit on finalization)
+  - `finalize_keep_worktree`: `false` (removes worktree checkout after finalization while keeping the branch for review)
 
 ## Build & Test
 
@@ -107,5 +110,7 @@ Default config path: `~/.config/espionage/config.json` (override with `--config`
 | `espionage sync` | Run a single scrape pass (`--sink`, `--out`, `--config`, `--worktrees-dir`, `--base-branch`, `--branch-prefix`, `--commit-mode`, `--host-path`, `--sbx`, `--only`, `--dry-run`, `--json`) |
 | `espionage daemon` | Run an initial scrape and poll continuously on `--interval` until `SIGINT`/`SIGTERM` |
 | `espionage status` | Print tracked targets, branches, skill counts, and last seen timestamps from `state.json` |
+| `espionage scout` | Read-only discovery of host agent and `sbx` sandbox skill directories with skill counts and configured indicator |
+| `espionage prune` | Remove merged (`--merged`), finalized (`--all`), or specific (`--target`) git worktrees and branches |
 | `espionage init` | Write a starter `config.json` (`--sink`, `--out`, `--config`, `--force`) |
 | `espionage version` | Print version |

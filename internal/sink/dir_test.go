@@ -81,8 +81,8 @@ func TestDirSinkMirrorIdempotencyAndPreservation(t *testing.T) {
 	}
 
 	// Sandbox disappears: MarkMissing must preserve skill-a on disk.
-	if err := ds.MarkMissing(context.Background(), target, "sandbox stopped", false); err != nil {
-		t.Fatalf("MarkMissing failed: %v", err)
+	if status, err := ds.MarkMissing(context.Background(), target, "sandbox stopped", false); err != nil || status != "missing" {
+		t.Fatalf("MarkMissing failed: status=%q err=%v", status, err)
 	}
 	if err := ds.Flush(false); err != nil {
 		t.Fatalf("Flush failed: %v", err)
