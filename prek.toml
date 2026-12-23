@@ -1,0 +1,12 @@
+#:schema https://www.schemastore.org/prek.json
+
+fail_fast = true
+
+[[repos]]
+repo = "https://github.com/betterleaks/betterleaks"
+rev = "v2.0.3"
+
+hooks = [
+  { id = "betterleaks" },
+]
+
