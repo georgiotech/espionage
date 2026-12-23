@@ -1,0 +1,9 @@
+# Compiled binaries
+/espionage
+/bin/
+*.exe
+*.test
+*.out
+
+# Local scratch / debug
+.DS_Store
