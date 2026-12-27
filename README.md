@@ -31,7 +31,7 @@ Writes each scraped skill set (each host agent and each `(sandbox, profile)`) in
 
 ## Build & Test
 
-`espionage` uses the Go standard library only (zero third-party dependencies).
+`espionage` is written in pure Go (CGO-free) and uses [Charmbracelet Lip Gloss v2](https://github.com/charmbracelet/lipgloss) for colorized terminal tables and per-skill diff trees (`--color auto|always|never`, honoring `NO_COLOR` and TTY detection).
 
 ```bash
 # Run unit tests
@@ -107,9 +107,9 @@ Default config path: `~/.config/espionage/config.json` (override with `--config`
 
 | Command | Purpose |
 | --- | --- |
-| `espionage sync` | Run a single scrape pass (`--sink`, `--out`, `--config`, `--worktrees-dir`, `--base-branch`, `--branch-prefix`, `--commit-mode`, `--host-path`, `--sbx`, `--only`, `--dry-run`, `--json`) |
+| `espionage sync` | Run a single scrape pass and display added (`+`), modified (`~`), and removed (`-`) skills (`--sink`, `--out`, `--config`, `--worktrees-dir`, `--base-branch`, `--branch-prefix`, `--commit-mode`, `--host-path`, `--sbx`, `--only`, `--dry-run`, `--color`, `--json`) |
 | `espionage daemon` | Run an initial scrape and poll continuously on `--interval` until `SIGINT`/`SIGTERM` |
-| `espionage status` | Print tracked targets, branches, skill counts, and last seen timestamps from `state.json` |
+| `espionage status` | Print tracked targets, branches, skill counts, last deltas, and last seen timestamps from `state.json` |
 | `espionage scout` | Read-only discovery of host agent and `sbx` sandbox skill directories with skill counts and configured indicator |
 | `espionage prune` | Remove merged (`--merged`), finalized (`--all`), or specific (`--target`) git worktrees and branches |
 | `espionage init` | Write a starter `config.json` (`--sink`, `--out`, `--config`, `--force`) |
