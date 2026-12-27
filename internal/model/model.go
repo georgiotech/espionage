@@ -1,6 +1,7 @@
 package model
 
 import (
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -33,11 +34,81 @@ type TargetSpec struct {
 	RawPath string     `json:"raw_path,omitempty"`
 }
 
+// SkillChanges captures skills added, modified, or removed during a sync execution.
+type SkillChanges struct {
+	Added    []string `json:"added,omitempty"`
+	Modified []string `json:"modified,omitempty"`
+	Removed  []string `json:"removed,omitempty"`
+}
+
+// Empty reports whether any skills were added, modified, or removed.
+func (c SkillChanges) Empty() bool {
+	return len(c.Added) == 0 && len(c.Modified) == 0 && len(c.Removed) == 0
+}
+
+// Total returns the total count of skill-level changes.
+func (c SkillChanges) Total() int {
+	return len(c.Added) + len(c.Modified) + len(c.Removed)
+}
+
+// DiffSkills computes added, modified, and removed skills between a previous snapshot
+// and a newly extracted snapshot. When prevDigests is empty but prevSkills is populated,
+// additions and removals are still detected accurately.
+func DiffSkills(prevDigests, nextDigests map[string]string, prevSkills, nextSkills []string) SkillChanges {
+	nextSet := make(map[string]struct{}, len(nextSkills)+len(nextDigests))
+	for _, s := range nextSkills {
+		nextSet[s] = struct{}{}
+	}
+	for s := range nextDigests {
+		nextSet[s] = struct{}{}
+	}
+
+	prevSet := make(map[string]struct{}, len(prevSkills)+len(prevDigests))
+	for _, s := range prevSkills {
+		prevSet[s] = struct{}{}
+	}
+	for s := range prevDigests {
+		prevSet[s] = struct{}{}
+	}
+
+	var changes SkillChanges
+	for s := range nextSet {
+		if len(prevDigests) > 0 {
+			oldDigest, existed := prevDigests[s]
+			if !existed {
+				if _, inPrevSkills := prevSet[s]; !inPrevSkills {
+					changes.Added = append(changes.Added, s)
+				}
+				continue
+			}
+			if newDigest, ok := nextDigests[s]; ok && oldDigest != newDigest {
+				changes.Modified = append(changes.Modified, s)
+			}
+			continue
+		}
+		if _, existed := prevSet[s]; !existed {
+			changes.Added = append(changes.Added, s)
+		}
+	}
+
+	for s := range prevSet {
+		if _, exists := nextSet[s]; !exists {
+			changes.Removed = append(changes.Removed, s)
+		}
+	}
+
+	sort.Strings(changes.Added)
+	sort.Strings(changes.Modified)
+	sort.Strings(changes.Removed)
+	return changes
+}
+
 // ExtractResult describes the outcome of extracting a target into a staging directory.
 type ExtractResult struct {
 	Found         bool
 	MissingReason string
 	Skills        []string
+	SkillDigests  map[string]string
 	FileCount     int
 	TotalBytes    int64
 	Digest        string
@@ -52,6 +123,7 @@ type ApplyResult struct {
 	Changed    bool
 	DryRun     bool
 	Skills     []string
+	Changes    SkillChanges
 	FileCount  int
 	TotalBytes int64
 	Digest     string
@@ -77,6 +149,7 @@ type SyncOutcome struct {
 	CommitSHA  string        `json:"commit_sha,omitempty"`
 	Changed    bool          `json:"changed"`
 	Skills     []string      `json:"skills,omitempty"`
+	Changes    *SkillChanges `json:"changes,omitempty"`
 	FileCount  int           `json:"file_count"`
 	TotalBytes int64         `json:"total_bytes"`
 	Digest     string        `json:"digest,omitempty"`

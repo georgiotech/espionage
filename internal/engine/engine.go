@@ -156,11 +156,20 @@ func (e *Engine) syncTarget(ctx context.Context, target model.TargetSpec, dryRun
 		}
 	}
 
+	var changesPtr *model.SkillChanges
+	if !applyRes.Changes.Empty() {
+		c := applyRes.Changes
+		changesPtr = &c
+	}
+
 	e.logger.Info("scraped target",
 		"target", target.ID,
 		"status", status,
 		"changed", applyRes.Changed,
 		"skills", len(res.Skills),
+		"added", len(applyRes.Changes.Added),
+		"modified", len(applyRes.Changes.Modified),
+		"removed", len(applyRes.Changes.Removed),
 		"files", res.FileCount,
 		"branch", applyRes.Branch,
 		"dry_run", dryRun,
@@ -174,6 +183,7 @@ func (e *Engine) syncTarget(ctx context.Context, target model.TargetSpec, dryRun
 		CommitSHA:  applyRes.CommitSHA,
 		Changed:    applyRes.Changed,
 		Skills:     applyRes.Skills,
+		Changes:    changesPtr,
 		FileCount:  applyRes.FileCount,
 		TotalBytes: applyRes.TotalBytes,
 		Digest:     applyRes.Digest,

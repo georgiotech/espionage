@@ -133,17 +133,18 @@ func (s *SbxSource) Extract(ctx context.Context, target model.TargetSpec, destDi
 		return model.ExtractResult{}, fmt.Errorf("extract tar from sandbox %q: %w", target.Sandbox, err)
 	}
 
-	skills, count, totalBytes, digest, err := FinalizeTree(destDir)
+	sum, err := FinalizeTreeSummary(destDir)
 	if err != nil {
 		return model.ExtractResult{}, fmt.Errorf("finalize extracted sbx tree: %w", err)
 	}
 
 	return model.ExtractResult{
-		Found:      true,
-		Skills:     skills,
-		FileCount:  count,
-		TotalBytes: totalBytes,
-		Digest:     digest,
+		Found:        true,
+		Skills:       sum.Skills,
+		SkillDigests: sum.SkillDigests,
+		FileCount:    sum.FileCount,
+		TotalBytes:   sum.TotalBytes,
+		Digest:       sum.Digest,
 	}, nil
 }
 

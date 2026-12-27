@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"espionage/internal/model"
@@ -45,6 +46,9 @@ func TestDirSinkMirrorIdempotencyAndPreservation(t *testing.T) {
 	if !res1.Changed {
 		t.Fatal("expected Changed=true on first apply")
 	}
+	if !reflect.DeepEqual(res1.Changes, model.SkillChanges{Added: []string{"skill-a", "skill-b"}}) {
+		t.Fatalf("res1.Changes = %+v, want added=[skill-a skill-b]", res1.Changes)
+	}
 
 	// Second sync with same digest: unchanged.
 	res2, err := ds.Apply(context.Background(), target, stage1, model.ExtractResult{
@@ -59,15 +63,38 @@ func TestDirSinkMirrorIdempotencyAndPreservation(t *testing.T) {
 	if res2.Changed {
 		t.Fatal("expected Changed=false on identical digest")
 	}
+	if !res2.Changes.Empty() {
+		t.Fatalf("expected empty changes on unchanged sync, got %+v", res2.Changes)
+	}
 
-	// Third sync: skill-b deleted while sandbox is alive -> removed from dest.
+	// Third sync: skill-b deleted while sandbox is alive -> removed from dest, skill-a modified, skill-c added.
 	stage3 := t.TempDir()
 	writeTestFile(t, filepath.Join(stage3, "skill-a", "SKILL.md"), "# A v2\n")
+	writeTestFile(t, filepath.Join(stage3, "skill-c", "SKILL.md"), "# C v1\n")
+
+	// Verify dry-run reports the exact delta without mutating state.
+	dryRes, err := ds.Apply(context.Background(), target, stage3, model.ExtractResult{
+		Found:     true,
+		Skills:    []string{"skill-a", "skill-c"},
+		FileCount: 2,
+		Digest:    "digest-2",
+	}, true)
+	if err != nil {
+		t.Fatalf("dry-run Apply failed: %v", err)
+	}
+	wantChanges := model.SkillChanges{
+		Added:    []string{"skill-c"},
+		Modified: []string{"skill-a"},
+		Removed:  []string{"skill-b"},
+	}
+	if !reflect.DeepEqual(dryRes.Changes, wantChanges) {
+		t.Fatalf("dryRes.Changes = %+v, want %+v", dryRes.Changes, wantChanges)
+	}
 
 	res3, err := ds.Apply(context.Background(), target, stage3, model.ExtractResult{
 		Found:     true,
-		Skills:    []string{"skill-a"},
-		FileCount: 1,
+		Skills:    []string{"skill-a", "skill-c"},
+		FileCount: 2,
 		Digest:    "digest-2",
 	}, false)
 	if err != nil {
@@ -75,6 +102,9 @@ func TestDirSinkMirrorIdempotencyAndPreservation(t *testing.T) {
 	}
 	if !res3.Changed {
 		t.Fatal("expected Changed=true on updated digest")
+	}
+	if !reflect.DeepEqual(res3.Changes, wantChanges) {
+		t.Fatalf("res3.Changes = %+v, want %+v", res3.Changes, wantChanges)
 	}
 	if _, err := os.Stat(filepath.Join(res3.DestPath, "skill-b")); !os.IsNotExist(err) {
 		t.Fatalf("expected deleted skill-b to be pruned from %s", res3.DestPath)

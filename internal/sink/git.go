@@ -309,6 +309,10 @@ func (g *GitWorktreeSink) Apply(
 		commitSHA = prev.CommitSHA
 	}
 
+	nextDigests := resolveNextSkillDigests(stagedDir, res, g.exclude)
+	var baseSum tree.Summary
+	hasBaseSum := false
+
 	// Lazy worktree path: if neither worktree nor branch exists yet and lazy_worktrees is enabled,
 	// skip materializing a worktree/branch when scraped content matches base_sha:<relSubdir>.
 	if g.lazyWorktrees && !wtExists && !branchExists {
@@ -319,9 +323,15 @@ func (g *GitWorktreeSink) Apply(
 		if baseSHA == "" {
 			baseSHA = resolvedBase
 		}
-		matchesBase, err := g.stagedMatchesBase(ctx, resolvedBase, orphan, res)
+		var baseExists bool
+		baseSum, baseExists, err = g.scanBaseTree(ctx, resolvedBase, orphan)
 		if err != nil {
 			return model.ApplyResult{}, err
+		}
+		hasBaseSum = true
+		matchesBase := res.FileCount == 0
+		if baseExists {
+			matchesBase = baseSum.Digest == res.Digest
 		}
 		if matchesBase {
 			if !dryRun {
@@ -331,6 +341,7 @@ func (g *GitWorktreeSink) Apply(
 				ts.Status = "clean"
 				ts.Digest = res.Digest
 				ts.Skills = append([]string(nil), res.Skills...)
+				ts.SkillDigests = cloneStringMap(nextDigests)
 				ts.FileCount = res.FileCount
 				ts.TotalBytes = res.TotalBytes
 				ts.LastSeen = now
@@ -352,10 +363,43 @@ func (g *GitWorktreeSink) Apply(
 
 	changed := prev == nil || prev.Digest != res.Digest || !wtExists || !destExists
 
+	var changes model.SkillChanges
+	if changed {
+		var prevDigests map[string]string
+		var prevSkills []string
+		switch {
+		case prev != nil && len(prev.SkillDigests) > 0:
+			prevDigests, prevSkills = prev.SkillDigests, prev.Skills
+		case destExists:
+			prevDigests, prevSkills = resolvePrevSkillDigests(prev, dest, true, g.exclude)
+		case prev == nil && !wtExists:
+			if !hasBaseSum {
+				if resolvedBase, orphan, err := g.resolveBaseCommit(ctx); err == nil {
+					if sum, _, scanErr := g.scanBaseTree(ctx, resolvedBase, orphan); scanErr == nil {
+						baseSum = sum
+						hasBaseSum = true
+					}
+				}
+			}
+			prevDigests, prevSkills = baseSum.SkillDigests, baseSum.Skills
+		case prev != nil && prev.Status == "clean" && prev.BaseSHA != "":
+			if sum, _, scanErr := g.scanBaseTree(ctx, prev.BaseSHA, false); scanErr == nil {
+				prevDigests, prevSkills = sum.SkillDigests, sum.Skills
+			} else {
+				prevSkills = prev.Skills
+			}
+		case prev != nil:
+			prevSkills = prev.Skills
+		}
+		changes = model.DiffSkills(prevDigests, nextDigests, prevSkills, res.Skills)
+	}
+
 	if dryRun {
 		status := "unchanged"
-		if changed {
+		if changed && (!changes.Empty() || res.FileCount > 0) {
 			status = "synced"
+		} else if res.FileCount == 0 {
+			status = "empty"
 		}
 		return model.ApplyResult{
 			DestPath:   dest,
@@ -365,6 +409,7 @@ func (g *GitWorktreeSink) Apply(
 			Changed:    changed,
 			DryRun:     true,
 			Skills:     res.Skills,
+			Changes:    changes,
 			FileCount:  res.FileCount,
 			TotalBytes: res.TotalBytes,
 			Digest:     res.Digest,
@@ -415,6 +460,11 @@ func (g *GitWorktreeSink) Apply(
 	}
 	ts.Digest = res.Digest
 	ts.Skills = append([]string(nil), res.Skills...)
+	ts.SkillDigests = cloneStringMap(nextDigests)
+	if changed && !changes.Empty() {
+		c := changes
+		ts.LastChanges = &c
+	}
 	ts.FileCount = res.FileCount
 	ts.TotalBytes = res.TotalBytes
 	ts.LastSeen = now
@@ -426,10 +476,10 @@ func (g *GitWorktreeSink) Apply(
 	ts.LastError = ""
 
 	status := "unchanged"
-	if res.FileCount == 0 {
-		status = "empty"
-	} else if changed {
+	if changed && (!changes.Empty() || res.FileCount > 0) {
 		status = "synced"
+	} else if res.FileCount == 0 {
+		status = "empty"
 	}
 
 	return model.ApplyResult{
@@ -440,6 +490,7 @@ func (g *GitWorktreeSink) Apply(
 		Changed:    changed,
 		DryRun:     false,
 		Skills:     res.Skills,
+		Changes:    changes,
 		FileCount:  res.FileCount,
 		TotalBytes: res.TotalBytes,
 		Digest:     res.Digest,
@@ -774,22 +825,22 @@ func (g *GitWorktreeSink) branchHasNetDiff(ctx context.Context, baseSHA, branch 
 	return false, fmt.Errorf("diff %s..%s: %w (%s)", baseSHA, branch, err, stderr)
 }
 
-func (g *GitWorktreeSink) stagedMatchesBase(ctx context.Context, baseSHA string, orphan bool, res model.ExtractResult) (bool, error) {
+func (g *GitWorktreeSink) scanBaseTree(ctx context.Context, baseSHA string, orphan bool) (tree.Summary, bool, error) {
 	if orphan || baseSHA == "" {
-		return res.FileCount == 0, nil
+		return tree.Summary{}, false, nil
 	}
 
 	slashSub := filepath.ToSlash(g.relSubdir)
 	if g.relSubdir != "." {
 		if _, _, err := runGit(ctx, g.gitBin, g.repoRoot, "cat-file", "-e", baseSHA+":"+slashSub); err != nil {
-			// Subdirectory does not exist at baseSHA: matches base only when scraped tree is empty.
-			return res.FileCount == 0, nil
+			// Subdirectory does not exist at baseSHA.
+			return tree.Summary{}, false, nil
 		}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "espionage-base-*")
 	if err != nil {
-		return false, fmt.Errorf("create temp dir for base comparison: %w", err)
+		return tree.Summary{}, false, fmt.Errorf("create temp dir for base comparison: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
@@ -800,30 +851,30 @@ func (g *GitWorktreeSink) stagedMatchesBase(ctx context.Context, baseSHA string,
 	cmd := exec.CommandContext(ctx, g.gitBin, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return false, err
+		return tree.Summary{}, false, err
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return false, fmt.Errorf("start git archive: %w", err)
+		return tree.Summary{}, false, fmt.Errorf("start git archive: %w", err)
 	}
 
 	extractErr := extractArchiveSubdir(stdout, tmpDir, slashSub)
 	_, _ = io.Copy(io.Discard, stdout)
 	waitErr := cmd.Wait()
 	if waitErr != nil {
-		return false, fmt.Errorf("git archive %s: %w (%s)", baseSHA, waitErr, strings.TrimSpace(stderr.String()))
+		return tree.Summary{}, false, fmt.Errorf("git archive %s: %w (%s)", baseSHA, waitErr, strings.TrimSpace(stderr.String()))
 	}
 	if extractErr != nil {
-		return false, fmt.Errorf("extract base archive: %w", extractErr)
+		return tree.Summary{}, false, fmt.Errorf("extract base archive: %w", extractErr)
 	}
 
 	baseSummary, err := tree.Scan(tmpDir, g.exclude)
 	if err != nil {
-		return false, fmt.Errorf("scan base tree: %w", err)
+		return tree.Summary{}, false, fmt.Errorf("scan base tree: %w", err)
 	}
-	return baseSummary.Digest == res.Digest, nil
+	return baseSummary, true, nil
 }
 
 func extractArchiveSubdir(r io.Reader, destRoot, slashSubdir string) error {
