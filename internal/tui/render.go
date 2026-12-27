@@ -161,13 +161,14 @@ func (r *Renderer) RenderSync(outcomes []model.SyncOutcome, dryRun bool) {
 
 func (r *Renderer) formatSyncDetail(o model.SyncOutcome) string {
 	if o.Message != "" {
+		msg := truncateEnd(strings.ReplaceAll(o.Message, "\n", " "), 64)
 		if o.Status == "error" {
-			return styleRemovedText.Render(o.Message)
+			return styleRemovedText.Render(msg)
 		}
 		if o.Status == "missing" {
-			return styleModifiedText.Render(o.Message)
+			return styleModifiedText.Render(msg)
 		}
-		return styleMuted.Render(o.Message)
+		return styleMuted.Render(msg)
 	}
 	if o.Branch != "" {
 		ref := styleInfo.Render(o.Branch)
@@ -195,7 +196,7 @@ func (r *Renderer) renderSkillChangeTree(o model.SyncOutcome) string {
 
 	t := tree.Root(rootLabel).
 		Enumerator(tree.RoundedEnumerator).
-		EnumeratorStyle(styleBorder)
+		EnumeratorStyle(styleBorder.PaddingRight(1))
 
 	for _, skill := range o.Changes.Added {
 		t.Child(styleAdded.Render("+ added   ") + "  " + styleAddedText.Render(skill))
@@ -208,6 +209,14 @@ func (r *Renderer) renderSkillChangeTree(o model.SyncOutcome) string {
 	}
 
 	return t.String()
+}
+
+func truncateEnd(s string, maxRunes int) string {
+	runes := []rune(strings.TrimSpace(s))
+	if len(runes) <= maxRunes || maxRunes <= 1 {
+		return string(runes)
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 // RenderStatus prints a styled status view matching `espionage sync`.
