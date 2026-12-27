@@ -316,7 +316,7 @@ func (r *Renderer) RenderStatus(st *state.State, statePath string) {
 			summaryParts = append(summaryParts, formatStatusCount(key, n))
 		}
 	}
-	b.WriteString(r.fitLine(strings.Join(summaryParts, styleMuted.Render(" · "))))
+	b.WriteString(r.wrapSummaryParts(summaryParts))
 	b.WriteString("\n\n")
 
 	now := r.now()
@@ -363,16 +363,21 @@ func (r *Renderer) RenderStatus(st *state.State, statePath string) {
 		}
 		b.WriteString(r.renderFittedTable(headers, rows, rightAlign, flexCol))
 	default: // tierWide
+		showDest := !hasBranches || r.width == 0 || r.width >= 140
 		headers := []string{"TARGET", "STATUS", "SKILLS", "FILES"}
 		rightAlign := map[int]bool{2: true, 3: true}
 		if hasDeltas {
 			headers = append(headers, "LAST DELTA")
 		}
+		flexCol := len(headers)
 		if hasBranches {
 			headers = append(headers, "BRANCH")
 		}
-		headers = append(headers, "LAST SEEN", "DEST")
-		flexCol := len(headers) - 1
+		headers = append(headers, "LAST SEEN")
+		if showDest {
+			flexCol = len(headers)
+			headers = append(headers, "DEST")
+		}
 
 		rows := make([][]string, 0, len(ids))
 		for _, id := range ids {
@@ -393,10 +398,10 @@ func (r *Renderer) RenderStatus(st *state.State, statePath string) {
 					row = append(row, styleMuted.Render("—"))
 				}
 			}
-			row = append(row,
-				styleMuted.Render(formatRelativeTime(ts.LastSeen, now)),
-				styleMuted.Render(r.shortenPath(ts.DestPath)),
-			)
+			row = append(row, styleMuted.Render(formatRelativeTime(ts.LastSeen, now)))
+			if showDest {
+				row = append(row, styleMuted.Render(r.shortenPath(ts.DestPath)))
+			}
 			rows = append(rows, row)
 		}
 		b.WriteString(r.renderFittedTable(headers, rows, rightAlign, flexCol))
@@ -480,7 +485,7 @@ func (r *Renderer) RenderScout(findings []scout.Finding) {
 	if unconfigured > 0 {
 		summaryParts = append(summaryParts, styleMuted.Render(fmt.Sprintf("%d unconfigured", unconfigured)))
 	}
-	b.WriteString(r.fitLine(strings.Join(summaryParts, styleMuted.Render(" · "))))
+	b.WriteString(r.wrapSummaryParts(summaryParts))
 	b.WriteString("\n\n")
 
 	switch r.tier() {
@@ -505,10 +510,11 @@ func (r *Renderer) RenderScout(findings []scout.Finding) {
 			2,
 		))
 	default: // tierWide
+		showNotes := r.width == 0 || r.width >= 135
 		rows := make([][]string, 0, len(findings))
 		for _, f := range findings {
 			status := renderStatus(f.Status)
-			if f.Note != "" {
+			if showNotes && f.Note != "" {
 				status += " " + styleMuted.Render("("+f.Note+")")
 			}
 			rows = append(rows, []string{
@@ -520,11 +526,15 @@ func (r *Renderer) RenderScout(findings []scout.Finding) {
 				status,
 			})
 		}
+		flexCol := 2
+		if showNotes {
+			flexCol = 5
+		}
 		b.WriteString(r.renderFittedTable(
 			[]string{"KIND", "TARGET", "PATH", "SKILLS", "CONFIGURED", "STATUS"},
 			rows,
 			map[int]bool{3: true},
-			5,
+			flexCol,
 		))
 	}
 

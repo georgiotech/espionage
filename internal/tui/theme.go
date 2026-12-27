@@ -223,6 +223,33 @@ func (r *Renderer) shortenPath(p string) string {
 	return p
 }
 
+func (r *Renderer) wrapSummaryParts(parts []string) string {
+	sep := styleMuted.Render(" · ")
+	joined := strings.Join(parts, sep)
+	if r.width <= 0 || ansi.StringWidth(joined) <= r.width {
+		return joined
+	}
+	var lines []string
+	cur := ""
+	for _, p := range parts {
+		if cur == "" {
+			cur = p
+			continue
+		}
+		candidate := cur + sep + p
+		if ansi.StringWidth(candidate) > r.width {
+			lines = append(lines, r.fitLine(cur))
+			cur = p
+		} else {
+			cur = candidate
+		}
+	}
+	if cur != "" {
+		lines = append(lines, r.fitLine(cur))
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (r *Renderer) formatSummaryStrip(left, right string) string {
 	sep := styleMuted.Render("  │  ")
 	combined := left + sep + right
