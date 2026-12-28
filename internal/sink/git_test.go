@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -161,6 +162,9 @@ func TestGitSinkLazyWorktreeAndDirtyGuard(t *testing.T) {
 	if !res2.Changed || res2.Branch == "" || res2.CommitSHA == "" {
 		t.Fatalf("expected materialized branch & commit, got %+v", res2)
 	}
+	if !reflect.DeepEqual(res2.Changes, model.SkillChanges{Modified: []string{"a"}}) {
+		t.Fatalf("res2.Changes = %+v, want modified=[a]", res2.Changes)
+	}
 
 	// Manual edit inside managed worktree must trigger dirty-worktree guard.
 	writeTestFile(t, filepath.Join(gs.WorktreePath(target), "skills", "manual.txt"), "uncommitted\n")
@@ -311,6 +315,89 @@ func TestGitSinkFinalizationSquashAndPrune(t *testing.T) {
 	}
 	if gs.branchExists(ctx, branch) {
 		t.Fatalf("expected merged branch %q to be deleted", branch)
+	}
+}
+
+func TestGitSinkSkillChangesTracking(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestGitRepo(t, map[string]string{
+		"skills/keep/SKILL.md":   "# keep\n",
+		"skills/edit/SKILL.md":   "# edit v1\n",
+		"skills/remove/SKILL.md": "# remove\n",
+	})
+
+	wtDir := filepath.Join(t.TempDir(), "worktrees")
+	gs, err := NewGit(ctx, GitOptions{
+		TargetDir:     filepath.Join(repoDir, "skills"),
+		WorktreesDir:  wtDir,
+		LazyWorktrees: boolP(true),
+	})
+	if err != nil {
+		t.Fatalf("NewGit failed: %v", err)
+	}
+
+	target := model.TargetSpec{
+		ID:   "host/agy-global",
+		Kind: model.KindHost,
+		Name: "agy-global",
+		Path: "/fake/agy",
+	}
+
+	// First sync: keep unchanged, edit modified, remove deleted, brand-new added (vs base_sha).
+	stage1 := t.TempDir()
+	writeTestFile(t, filepath.Join(stage1, "keep", "SKILL.md"), "# keep\n")
+	writeTestFile(t, filepath.Join(stage1, "edit", "SKILL.md"), "# edit v2\n")
+	writeTestFile(t, filepath.Join(stage1, "brand-new", "SKILL.md"), "# new\n")
+	sum1, err := tree.Scan(stage1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res1, err := gs.Apply(ctx, target, stage1, model.ExtractResult{
+		Found:        true,
+		Skills:       sum1.Skills,
+		SkillDigests: sum1.SkillDigests,
+		FileCount:    sum1.FileCount,
+		TotalBytes:   sum1.TotalBytes,
+		Digest:       sum1.Digest,
+	}, false)
+	if err != nil {
+		t.Fatalf("first Apply failed: %v", err)
+	}
+	want1 := model.SkillChanges{
+		Added:    []string{"brand-new"},
+		Modified: []string{"edit"},
+		Removed:  []string{"remove"},
+	}
+	if !reflect.DeepEqual(res1.Changes, want1) {
+		t.Fatalf("res1.Changes = %+v, want %+v", res1.Changes, want1)
+	}
+
+	// Second sync: remove all remaining skills -> all 3 removed, status=synced (changed=true).
+	stageEmpty := t.TempDir()
+	sumEmpty, err := tree.Scan(stageEmpty, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := gs.Apply(ctx, target, stageEmpty, model.ExtractResult{
+		Found:        true,
+		Skills:       sumEmpty.Skills,
+		SkillDigests: sumEmpty.SkillDigests,
+		FileCount:    sumEmpty.FileCount,
+		TotalBytes:   sumEmpty.TotalBytes,
+		Digest:       sumEmpty.Digest,
+	}, false)
+	if err != nil {
+		t.Fatalf("empty Apply failed: %v", err)
+	}
+	want2 := model.SkillChanges{
+		Removed: []string{"brand-new", "edit", "keep"},
+	}
+	if !reflect.DeepEqual(res2.Changes, want2) {
+		t.Fatalf("res2.Changes = %+v, want %+v", res2.Changes, want2)
+	}
+	if res2.Status != "synced" || !res2.Changed {
+		t.Fatalf("expected status=synced changed=true when skills removed, got status=%q changed=%v", res2.Status, res2.Changed)
 	}
 }
 

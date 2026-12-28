@@ -9,10 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"sort"
 	"strings"
-	"text/tabwriter"
-	"time"
 
 	"espionage/internal/config"
 	"espionage/internal/engine"
@@ -22,10 +19,11 @@ import (
 	"espionage/internal/sink"
 	"espionage/internal/source"
 	"espionage/internal/state"
+	"espionage/internal/tui"
 )
 
 // Version is the CLI version string (override at build time via -ldflags).
-var Version = "0.1.0-dev"
+var Version = "0.2.0-dev"
 
 type stringListFlag []string
 
@@ -57,9 +55,10 @@ type commonOptions struct {
 	dryRun       bool
 	verbose      bool
 	jsonOut      bool
+	colorMode    string
 }
 
-func bindCommonFlags(fs *flag.FlagSet, opts *commonOptions, includeJSON bool) {
+func bindCommonFlags(fs *flag.FlagSet, opts *commonOptions, interactive bool) {
 	fs.StringVar(&opts.configPath, "config", "", "Path to JSON config file (default: ~/.config/espionage/config.json)")
 	fs.StringVar(&opts.sinkKind, "sink", "", "Sink type: dir or git (overrides config)")
 	fs.StringVar(&opts.outDir, "out", "", "Output directory (for git sink, a path inside an existing git repo)")
@@ -74,8 +73,9 @@ func bindCommonFlags(fs *flag.FlagSet, opts *commonOptions, includeJSON bool) {
 	fs.StringVar(&opts.only, "only", "", "Comma-separated filter matching target kind (host|sbx), id, name, or sandbox")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "Scrape and diff without writing output files or state.json")
 	fs.BoolVar(&opts.verbose, "verbose", false, "Enable debug logging")
-	if includeJSON {
+	if interactive {
 		fs.BoolVar(&opts.jsonOut, "json", false, "Emit JSON output")
+		fs.StringVar(&opts.colorMode, "color", "auto", "Color output: auto, always, or never")
 	}
 }
 
@@ -143,7 +143,13 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	cfg, targets, eng, err := buildRuntime(ctx, opts, stderr)
+	colorMode, err := tui.ParseColorMode(opts.colorMode)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+
+	cfg, targets, eng, err := buildRuntime(ctx, opts, stderr, true)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -159,7 +165,7 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	} else {
-		printSyncTable(stdout, outcomes, opts.dryRun)
+		tui.New(stdout, colorMode).RenderSync(outcomes, opts.dryRun)
 	}
 
 	if syncErr != nil {
@@ -183,7 +189,7 @@ func runDaemon(ctx context.Context, args []string, _ io.Writer, stderr io.Writer
 		return 2
 	}
 
-	cfg, targets, eng, err := buildRuntime(ctx, opts, stderr)
+	cfg, targets, eng, err := buildRuntime(ctx, opts, stderr, false)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -208,7 +214,7 @@ func runDaemon(ctx context.Context, args []string, _ io.Writer, stderr io.Writer
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var configPath, sinkKind, outDir, stateFile, worktreesDir string
+	var configPath, sinkKind, outDir, stateFile, worktreesDir, colorFlag string
 	var jsonOut bool
 	fs.StringVar(&configPath, "config", "", "Path to JSON config file")
 	fs.StringVar(&sinkKind, "sink", "", "Sink type: dir or git (overrides config)")
@@ -216,10 +222,17 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.StringVar(&stateFile, "state", "", "Path to state.json (overrides config)")
 	fs.StringVar(&worktreesDir, "worktrees-dir", "", "Directory for git sink worktrees (overrides config)")
 	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	fs.StringVar(&colorFlag, "color", "auto", "Color output: auto, always, or never")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+
+	colorMode, err := tui.ParseColorMode(colorFlag)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 
@@ -263,62 +276,30 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 0
 	}
 
-	if len(st.Targets) == 0 {
-		_, _ = fmt.Fprintf(stdout, "No targets tracked yet (state file: %s)\n", resolvedState)
-		return 0
-	}
-
-	ids := make([]string, 0, len(st.Targets))
-	hasBranches := false
-	for id, ts := range st.Targets {
-		ids = append(ids, id)
-		if ts.Branch != "" {
-			hasBranches = true
-		}
-	}
-	sort.Strings(ids)
-
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	if hasBranches {
-		_, _ = fmt.Fprintln(tw, "TARGET\tKIND\tSTATUS\tSKILLS\tFILES\tBRANCH\tLAST SEEN\tDEST")
-	} else {
-		_, _ = fmt.Fprintln(tw, "TARGET\tKIND\tSTATUS\tSKILLS\tFILES\tLAST SEEN\tDEST")
-	}
-	for _, id := range ids {
-		ts := st.Targets[id]
-		lastSeen := "-"
-		if !ts.LastSeen.IsZero() {
-			lastSeen = ts.LastSeen.UTC().Format(time.RFC3339)
-		}
-		if hasBranches {
-			branch := ts.Branch
-			if branch == "" {
-				branch = "-"
-			}
-			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
-				ts.ID, ts.Kind, ts.Status, len(ts.Skills), ts.FileCount, branch, lastSeen, ts.DestPath)
-		} else {
-			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
-				ts.ID, ts.Kind, ts.Status, len(ts.Skills), ts.FileCount, lastSeen, ts.DestPath)
-		}
-	}
-	_ = tw.Flush()
+	tui.New(stdout, colorMode).RenderStatus(st, resolvedState)
 	return 0
 }
 
 func runInit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var configPath, sinkKind, outDir string
+	var configPath, sinkKind, outDir, colorFlag string
 	var force bool
 	fs.StringVar(&configPath, "config", "", "Path to write config file (default: ~/.config/espionage/config.json)")
 	fs.StringVar(&sinkKind, "sink", "", "Initial sink type: dir or git (default: dir)")
 	fs.StringVar(&outDir, "out", "", "Initial output_dir value")
 	fs.BoolVar(&force, "force", false, "Overwrite existing config file")
+	fs.StringVar(&colorFlag, "color", "auto", "Color output: auto, always, or never")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+
+	colorMode, err := tui.ParseColorMode(colorFlag)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 
@@ -363,14 +344,14 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	_, _ = fmt.Fprintf(stdout, "Wrote starter config to %s\n", targetPath)
+	tui.New(stdout, colorMode).RenderInit(targetPath)
 	return 0
 }
 
 func runScout(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("scout", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var configPath, sbxBinary string
+	var configPath, sbxBinary, colorFlag string
 	var noHost, noSbx, includeAll, jsonOut bool
 	fs.StringVar(&configPath, "config", "", "Path to JSON config file (default: ~/.config/espionage/config.json)")
 	fs.StringVar(&sbxBinary, "sbx-binary", "", "sbx CLI binary name or path (default: sbx)")
@@ -378,10 +359,17 @@ func runScout(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fs.BoolVar(&noSbx, "no-sbx", false, "Skip scouting sbx sandboxes")
 	fs.BoolVar(&includeAll, "all", false, "Include missing known host presets even when not configured")
 	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	fs.StringVar(&colorFlag, "color", "auto", "Color output: auto, always, or never")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+
+	colorMode, err := tui.ParseColorMode(colorFlag)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 
@@ -416,29 +404,14 @@ func runScout(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 0
 	}
 
-	if len(findings) == 0 {
-		_, _ = fmt.Fprintln(stdout, "No candidate skill targets found.")
-		return 0
-	}
-
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "KIND\tTARGET\tPATH\tSKILLS\tCONFIGURED\tSTATUS")
-	for _, f := range findings {
-		status := f.Status
-		if f.Note != "" {
-			status = fmt.Sprintf("%s (%s)", status, f.Note)
-		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\n",
-			f.Kind, f.Name, f.Path, f.SkillCount, f.Configured, status)
-	}
-	_ = tw.Flush()
+	tui.New(stdout, colorMode).RenderScout(findings)
 	return 0
 }
 
 func runPrune(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var configPath, outDir, stateFile, worktreesDir, baseBranch, targetID string
+	var configPath, outDir, stateFile, worktreesDir, baseBranch, targetID, colorFlag string
 	var merged, allFinalized, dryRun, jsonOut bool
 	fs.StringVar(&configPath, "config", "", "Path to JSON config file")
 	fs.StringVar(&outDir, "out", "", "Output directory inside existing git repo (overrides config)")
@@ -450,10 +423,17 @@ func runPrune(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fs.StringVar(&targetID, "target", "", "Explicitly prune a single target ID")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview prune actions without deleting worktrees or branches")
 	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	fs.StringVar(&colorFlag, "color", "auto", "Color output: auto, always, or never")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+
+	colorMode, err := tui.ParseColorMode(colorFlag)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 
@@ -535,28 +515,7 @@ func runPrune(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 0
 	}
 
-	if len(entries) == 0 {
-		_, _ = fmt.Fprintln(stdout, "Nothing to prune.")
-		return 0
-	}
-	if dryRun {
-		_, _ = fmt.Fprintln(stdout, "[dry-run] no worktrees, branches, or state entries were deleted")
-	}
-
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "TARGET\tBRANCH\tWORKTREE\tREASON")
-	for _, e := range entries {
-		br := e.Branch
-		if br == "" {
-			br = "-"
-		}
-		wt := e.WorktreePath
-		if wt == "" {
-			wt = "-"
-		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.TargetID, br, wt, e.Reason)
-	}
-	_ = tw.Flush()
+	tui.New(stdout, colorMode).RenderPrune(entries, dryRun)
 	return 0
 }
 
@@ -593,7 +552,7 @@ func resolveStatePath(ctx context.Context, cfg config.Config) (string, error) {
 	return cfg.ResolvedStateFile()
 }
 
-func buildRuntime(ctx context.Context, opts commonOptions, logOut io.Writer) (config.Config, []model.TargetSpec, *engine.Engine, error) {
+func buildRuntime(ctx context.Context, opts commonOptions, logOut io.Writer, quietInfo bool) (config.Config, []model.TargetSpec, *engine.Engine, error) {
 	cfg, _, err := config.Load(opts.configPath)
 	if err != nil {
 		return config.Config{}, nil, nil, err
@@ -714,7 +673,7 @@ func buildRuntime(ctx context.Context, opts commonOptions, logOut io.Writer) (co
 	level := slog.LevelInfo
 	if opts.verbose {
 		level = slog.LevelDebug
-	} else if opts.jsonOut {
+	} else if opts.jsonOut || quietInfo {
 		level = slog.LevelWarn
 	}
 	logger := slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: level}))
@@ -757,30 +716,4 @@ func filterTargets(targets []model.TargetSpec, filterCSV string) []model.TargetS
 		}
 	}
 	return matched
-}
-
-func printSyncTable(w io.Writer, outcomes []model.SyncOutcome, dryRun bool) {
-	if dryRun {
-		_, _ = fmt.Fprintln(w, "[dry-run] no files or state were modified")
-	}
-	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "TARGET\tKIND\tSTATUS\tSKILLS\tFILES\tDETAIL")
-	for _, o := range outcomes {
-		detail := o.DestPath
-		if o.Branch != "" {
-			if o.CommitSHA != "" && len(o.CommitSHA) >= 7 {
-				detail = fmt.Sprintf("%s @ %s (%s)", o.Branch, o.CommitSHA[:7], o.DestPath)
-			} else {
-				detail = fmt.Sprintf("%s (%s)", o.Branch, o.DestPath)
-			}
-		}
-		if o.Message != "" {
-			detail = o.Message
-		} else if len(o.Skills) > 0 {
-			detail = fmt.Sprintf("%s [%s]", detail, strings.Join(o.Skills, ", "))
-		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\n",
-			o.Target.ID, o.Target.Kind, o.Status, len(o.Skills), o.FileCount, detail)
-	}
-	_ = tw.Flush()
 }

@@ -50,17 +50,18 @@ func (h *HostSource) Extract(ctx context.Context, target model.TargetSpec, destD
 		return model.ExtractResult{}, err
 	}
 
-	skills, count, totalBytes, digest, err := FinalizeTree(destDir)
+	sum, err := FinalizeTreeSummary(destDir)
 	if err != nil {
 		return model.ExtractResult{}, fmt.Errorf("finalize extracted host tree: %w", err)
 	}
 
 	return model.ExtractResult{
-		Found:      true,
-		Skills:     skills,
-		FileCount:  count,
-		TotalBytes: totalBytes,
-		Digest:     digest,
+		Found:        true,
+		Skills:       sum.Skills,
+		SkillDigests: sum.SkillDigests,
+		FileCount:    sum.FileCount,
+		TotalBytes:   sum.TotalBytes,
+		Digest:       sum.Digest,
 	}, nil
 }
 

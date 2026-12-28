@@ -37,10 +37,16 @@ func SafeJoin(baseDir, relPath string) (string, error) {
 	return joined, nil
 }
 
+// FinalizeTreeSummary scans an extracted staging directory, returning discovered skills,
+// per-skill digests, file counts, byte counts, and the overall tree digest.
+func FinalizeTreeSummary(rootDir string) (tree.Summary, error) {
+	return tree.Scan(rootDir, nil)
+}
+
 // FinalizeTree scans an extracted staging directory, discovering skill names and computing
 // a deterministic SHA-256 digest over all extracted files.
 func FinalizeTree(rootDir string) (skills []string, fileCount int, totalBytes int64, digest string, err error) {
-	sum, err := tree.Scan(rootDir, nil)
+	sum, err := FinalizeTreeSummary(rootDir)
 	if err != nil {
 		return nil, 0, 0, "", err
 	}

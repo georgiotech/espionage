@@ -27,11 +27,13 @@ type TargetState struct {
 	WorktreePath string           `json:"worktree_path,omitempty"`
 	BaseSHA      string           `json:"base_sha,omitempty"`
 	CommitSHA    string           `json:"commit_sha,omitempty"`
-	Status       string           `json:"status"`
-	Digest      string           `json:"digest,omitempty"`
-	Skills      []string         `json:"skills,omitempty"`
-	FileCount   int              `json:"file_count"`
-	TotalBytes  int64            `json:"total_bytes"`
+	Status       string              `json:"status"`
+	Digest       string              `json:"digest,omitempty"`
+	Skills       []string            `json:"skills,omitempty"`
+	SkillDigests map[string]string   `json:"skill_digests,omitempty"`
+	LastChanges  *model.SkillChanges `json:"last_changes,omitempty"`
+	FileCount    int                 `json:"file_count"`
+	TotalBytes   int64               `json:"total_bytes"`
 	FirstSeen    time.Time        `json:"first_seen,omitempty"`
 	LastSeen     time.Time        `json:"last_seen,omitempty"`
 	LastSynced   time.Time        `json:"last_synced,omitempty"`

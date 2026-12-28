@@ -14,20 +14,30 @@ import (
 	"espionage/internal/exclude"
 )
 
-// Summary holds discovered skill names, counts, and a deterministic SHA-256 tree digest.
+// Summary holds discovered skill names, per-skill digests, counts, and a deterministic SHA-256 tree digest.
 type Summary struct {
-	Skills     []string
-	FileCount  int
-	TotalBytes int64
-	Digest     string
+	Skills       []string
+	SkillDigests map[string]string
+	FileCount    int
+	TotalBytes   int64
+	Digest       string
+}
+
+type fileRecord struct {
+	slashRel string
+	normMode uint64
+	size     int64
+	fileHash string
 }
 
 // Scan walks rootDir in deterministic lexical order, applying matcher exclusions (if non-nil),
-// discovering skill directories, and computing a deterministic SHA-256 digest over regular files.
+// discovering skill directories, and computing deterministic SHA-256 digests over regular files
+// both for the entire tree and per discovered skill.
 func Scan(rootDir string, matcher *exclude.Matcher) (Summary, error) {
 	hasher := sha256.New()
 	skillSet := make(map[string]struct{})
 	topDirs := make(map[string]struct{})
+	var files []fileRecord
 	var fileCount int
 	var totalBytes int64
 
@@ -92,7 +102,8 @@ func Scan(rootDir string, matcher *exclude.Matcher) (Summary, error) {
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(hasher, f)
+		fileHasher := sha256.New()
+		_, copyErr := io.Copy(io.MultiWriter(hasher, fileHasher), f)
 		closeErr := f.Close()
 		if copyErr != nil {
 			return copyErr
@@ -101,6 +112,13 @@ func Scan(rootDir string, matcher *exclude.Matcher) (Summary, error) {
 			return closeErr
 		}
 		_, _ = hasher.Write([]byte{0})
+
+		files = append(files, fileRecord{
+			slashRel: slashRel,
+			normMode: normMode,
+			size:     info.Size(),
+			fileHash: hex.EncodeToString(fileHasher.Sum(nil)),
+		})
 		return nil
 	})
 	if walkErr != nil {
@@ -121,10 +139,77 @@ func Scan(rootDir string, matcher *exclude.Matcher) (Summary, error) {
 	}
 	sort.Strings(skills)
 
+	var skillDigests map[string]string
+	if len(skills) > 0 {
+		skillDigests = computeSkillDigests(skills, files)
+	}
+
 	return Summary{
-		Skills:     skills,
-		FileCount:  fileCount,
-		TotalBytes: totalBytes,
-		Digest:     hex.EncodeToString(hasher.Sum(nil)),
+		Skills:       skills,
+		SkillDigests: skillDigests,
+		FileCount:    fileCount,
+		TotalBytes:   totalBytes,
+		Digest:       hex.EncodeToString(hasher.Sum(nil)),
 	}, nil
+}
+
+func computeSkillDigests(skills []string, files []fileRecord) map[string]string {
+	hashers := make(map[string]io.Writer, len(skills))
+	rawHashers := make(map[string]hashState, len(skills))
+	hasRootSkill := false
+	for _, s := range skills {
+		if s == "." {
+			hasRootSkill = true
+		}
+		h := sha256.New()
+		hashers[s] = h
+		rawHashers[s] = h
+	}
+
+	for _, rec := range files {
+		owner := owningSkill(rec.slashRel, skills, hasRootSkill)
+		if owner == "" {
+			continue
+		}
+		w := hashers[owner]
+		_, _ = io.WriteString(w, rec.slashRel)
+		_, _ = w.Write([]byte{0})
+		_, _ = io.WriteString(w, strconv.FormatUint(rec.normMode, 8))
+		_, _ = w.Write([]byte{0})
+		_, _ = io.WriteString(w, strconv.FormatInt(rec.size, 10))
+		_, _ = w.Write([]byte{0})
+		_, _ = io.WriteString(w, rec.fileHash)
+		_, _ = w.Write([]byte{0})
+	}
+
+	digests := make(map[string]string, len(skills))
+	for _, s := range skills {
+		digests[s] = hex.EncodeToString(rawHashers[s].Sum(nil))
+	}
+	return digests
+}
+
+type hashState interface {
+	Sum(b []byte) []byte
+}
+
+func owningSkill(slashRel string, skills []string, hasRootSkill bool) string {
+	best := ""
+	for _, s := range skills {
+		if s == "." {
+			continue
+		}
+		if slashRel == s || strings.HasPrefix(slashRel, s+"/") {
+			if len(s) > len(best) {
+				best = s
+			}
+		}
+	}
+	if best != "" {
+		return best
+	}
+	if hasRootSkill {
+		return "."
+	}
+	return ""
 }

@@ -63,6 +63,13 @@ func (d *DirSink) Apply(
 	destExists := statErr == nil
 	changed := prev == nil || prev.Digest != res.Digest || !destExists
 
+	nextDigests := resolveNextSkillDigests(stagedDir, res, nil)
+	var changes model.SkillChanges
+	if changed {
+		prevDigests, prevSkills := resolvePrevSkillDigests(prev, dest, destExists, nil)
+		changes = model.DiffSkills(prevDigests, nextDigests, prevSkills, res.Skills)
+	}
+
 	if !dryRun && changed {
 		if err := mirrorDir(ctx, stagedDir, dest); err != nil {
 			return model.ApplyResult{}, fmt.Errorf("mirror %q into %q: %w", target.ID, dest, err)
@@ -95,6 +102,11 @@ func (d *DirSink) Apply(
 		}
 		ts.Digest = res.Digest
 		ts.Skills = append([]string(nil), res.Skills...)
+		ts.SkillDigests = cloneStringMap(nextDigests)
+		if changed && !changes.Empty() {
+			c := changes
+			ts.LastChanges = &c
+		}
 		ts.FileCount = res.FileCount
 		ts.TotalBytes = res.TotalBytes
 		ts.LastSeen = now
@@ -106,11 +118,20 @@ func (d *DirSink) Apply(
 		ts.LastError = ""
 	}
 
+	status := "unchanged"
+	if changed && (!changes.Empty() || res.FileCount > 0) {
+		status = "synced"
+	} else if res.FileCount == 0 {
+		status = "empty"
+	}
+
 	return model.ApplyResult{
 		DestPath:   dest,
+		Status:     status,
 		Changed:    changed,
 		DryRun:     dryRun,
 		Skills:     res.Skills,
+		Changes:    changes,
 		FileCount:  res.FileCount,
 		TotalBytes: res.TotalBytes,
 		Digest:     res.Digest,
